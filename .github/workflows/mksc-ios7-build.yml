@@ -1181,7 +1181,7 @@ jobs:
               -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi" -DCMAKE_INSTALL_PREFIX="$LIBCXX_PREFIX" \
               -DCMAKE_SYSTEM_NAME=Darwin -DCMAKE_OSX_SYSROOT="$IOS_SDK" \
               -DCMAKE_C_COMPILER="$CLANG_DIR/clang" -DCMAKE_CXX_COMPILER="$CLANG_DIR/clang++" \
-              -DCMAKE_C_FLAGS="-target armv7-apple-ios7.0 -isysroot $IOS_SDK" -DCMAKE_CXX_FLAGS="-target armv7-apple-ios7.0 -isysroot $IOS_SDK" \
+              -DCMAKE_C_FLAGS="-target armv7-apple-ios7.0 -isysroot $IOS_SDK" -DCMAKE_CXX_FLAGS="-target armv7-apple-ios7.0 -isysroot $IOS_SDK -D_LIBCPP_HAS_NO_C11_ALIGNED_ALLOC" \
               -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DLIBCXX_ENABLE_SHARED=OFF -DLIBCXXABI_ENABLE_SHARED=OFF \
               -DCMAKE_AR="$CLANG_DIR/llvm-ar" -DCMAKE_RANLIB="$CLANG_DIR/llvm-ranlib" -DLIBCXX_ENABLE_FILESYSTEM=ON -DLIBCXX_ENABLE_EXCEPTIONS=ON -DLIBCXXABI_USE_LLVM_UNWINDER=OFF \
               -DLIBCXX_INCLUDE_TESTS=OFF -DLIBCXX_INCLUDE_BENCHMARKS=OFF
@@ -1696,7 +1696,7 @@ jobs:
           set(CMAKE_C_FLAGS_INIT   "${_t}")
           set(CMAKE_OBJC_FLAGS_INIT "${_t}")
           # The SDK's libc++ is C++11-era (no <filesystem>/<span>/<bit>): use a self-built modern libc++ for armv7-ios7.
-          set(CMAKE_CXX_FLAGS_INIT "${_t} -nostdinc++ -isystem $ENV{LIBCXX_PREFIX}/include/c++/v1 -D_LIBCPP_DISABLE_AVAILABILITY")
+          set(CMAKE_CXX_FLAGS_INIT "${_t} -nostdinc++ -isystem $ENV{LIBCXX_PREFIX}/include/c++/v1 -D_LIBCPP_DISABLE_AVAILABILITY -D_LIBCPP_HAS_NO_C11_ALIGNED_ALLOC")
           set(CMAKE_EXE_LINKER_FLAGS_INIT "${_t} -nostdlib++ $ENV{LIBCXX_PREFIX}/lib/libc++.a $ENV{LIBCXX_PREFIX}/lib/libc++abi.a -Wl,-dead_strip")
           set(CMAKE_AR "$ENV{CLANG_DIR}/llvm-ar" CACHE FILEPATH "")
           set(CMAKE_RANLIB "$ENV{CLANG_DIR}/llvm-ranlib" CACHE FILEPATH "")
