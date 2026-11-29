@@ -1730,7 +1730,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build clang perl curl ca-certificates \
-            git unzip zip xz-utils bzip2 ldid pkg-config
+            git unzip zip xz-utils bzip2 pkg-config libplist-dev libssl-dev
           pip install --quiet gdown
 
       - name: Get ROM and BIOS
@@ -1762,10 +1762,26 @@ jobs:
           done
           find "$SDK/usr/include" -name module.map | while read -r m; do mv "$m" "$(dirname "$m")/module.modulemap"; done
           TC="$THEOS/toolchain/linux/iphone"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
           echo "IOS_SDK=$SDK" >> "$GITHUB_ENV"
           echo "CLANG_DIR=$TC/bin" >> "$GITHUB_ENV"
           "$TC/bin/clang" --version | head -1
           ls "$TC/bin" | grep -E "^(clang|clang\+\+|llvm-ar|llvm-ranlib|ld64|lipo|otool|nm)$" || true
+
+      - name: Get ldid (not in Ubuntu 24.04 apt)
+        run: |
+          set -euo pipefail
+          if [ -x "$THEOS/toolchain/linux/iphone/bin/ldid" ]; then
+            sudo ln -sf "$THEOS/toolchain/linux/iphone/bin/ldid" /usr/local/bin/ldid
+          elif [ -x "$THEOS/bin/ldid" ]; then
+            sudo ln -sf "$THEOS/bin/ldid" /usr/local/bin/ldid
+          else
+            git clone --depth 1 https://github.com/ProcursusTeam/ldid.git /tmp/ldid
+            make -C /tmp/ldid -j"$(nproc)"
+            sudo install -m755 /tmp/ldid/ldid /usr/local/bin/ldid
+          fi
+          ldid 2>&1 | head -2 || true
+          command -v ldid
 
       - name: Cache armv7-ios7 libc++
         id: cache-libcxx
