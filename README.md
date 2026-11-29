@@ -25,7 +25,7 @@ players can link over the Internet or LAN with emulated link-cable netplay
 (see [`docs/NETPLAY.md`](docs/NETPLAY.md)). `v0.1.3` fixes cartridge saving,
 including Time Trial ghosts, by reporting the correct 64 KB flash chip identity.
 `v0.1.4` fixes delay-sync netplay checkpoint timeouts and keeps the Time Trial
-speedometer together when Adaptive Widescreen is enabled.
+speedometer together when Adaptive Widesvcreen is enabled.
 `v0.1.6` adds optional 2x/3x/4x internal resolution, keeps the course fly-in
 at the selected sampling density, and extends roadside billboards into the
 Adaptive Widescreen margins. Sprites and HUD retain their original artwork.
