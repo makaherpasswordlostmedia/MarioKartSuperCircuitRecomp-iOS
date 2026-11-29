@@ -1598,8 +1598,40 @@ jobs:
                target_sources(gbarecomp_runtime PRIVATE src/runtime/host_window_web.cpp)
                target_compile_definitions(gbarecomp_runtime PUBLIC GBARECOMP_WEB_HOST=1)
                message(STATUS "gbarecomp: host_backend=web")
+          diff --git a/src/armv4t/runtime_arm.h b/src/armv4t/runtime_arm.h
+          index bc00e5c..f6a8696 100644
+          --- a/src/armv4t/runtime_arm.h
+          +++ b/src/armv4t/runtime_arm.h
+          @@ -215,7 +215,10 @@ void runtime_dispatch_miss(uint32_t target_pc);
+           // first thing by the callee; nothing may run between. Thread-local so a
+           // second thread entering the runtime (TCP server, worker) can never observe
+           // or clobber the guest thread's hand-off.
+          -#if defined(__cplusplus)
+          +#if defined(GBARECOMP_IOS_HOST)
+          +// iOS 7 (armv7) has no TLS support; the iOS build runs exactly one guest thread and no TCP/debug worker.
+          +#  define GBARECOMP_TAIL_ARG_TLS
+          +#elif defined(__cplusplus)
+           #  define GBARECOMP_TAIL_ARG_TLS thread_local
+           #else
+           #  define GBARECOMP_TAIL_ARG_TLS _Thread_local
+          diff --git a/src/gba/gba_bus.cpp b/src/gba/gba_bus.cpp
+          index 6568d12..78d760b 100644
+          --- a/src/gba/gba_bus.cpp
+          +++ b/src/gba/gba_bus.cpp
+          @@ -684,7 +684,11 @@ const uint8_t* GbaBus::native_code_view(uint32_t address,uint32_t size) const {
+               if (!size) return nullptr;
+               const uint32_t region=address>>24;
+               if (uint64_t(address)+size>(uint64_t(region+1u)<<24)) return nullptr;
+          +#if defined(GBARECOMP_IOS_HOST)
+          +    static uint8_t scratch[64];  // no TLS on iOS 7
+          +#else
+               static thread_local uint8_t scratch[64];
+          +#endif
+               if (region==2u || region==3u) {
+                   const uint32_t mask=region==2u ? 0x3FFFFu : 0x7FFFu;
+                   const uint8_t* ram=region==2u ? ewram_.data() : iwram_.data();
           diff --git a/src/runtime/mobile_platform.cpp b/src/runtime/mobile_platform.cpp
-          index 0b3379e..8927419 100644
+          index 0b3379e..07e908d 100644
           --- a/src/runtime/mobile_platform.cpp
           +++ b/src/runtime/mobile_platform.cpp
           @@ -10,7 +10,11 @@
@@ -1615,16 +1647,31 @@ jobs:
            #include <pthread.h>
            #endif
            
-          @@ -35,7 +39,7 @@ static thread_local std::uintptr_t g_stack_guard_lo = 0;
+          @@ -27,15 +31,20 @@ namespace gbarecomp {
+           // Host-stack budget guard state (see mobile_stack_over_budget). File-local;
+           // armed per thread by run_stacked (mobile) or
+           // host_stack_guard_arm_current (desktop finite-stack threads).
+          -static thread_local std::uintptr_t g_stack_guard_lo = 0;
+          +#if defined(GBARECOMP_IOS_HOST)
+          +#  define GBARECOMP_STACK_TLS  // no TLS on iOS 7: single guest thread
+          +#else
+          +#  define GBARECOMP_STACK_TLS thread_local
+          +#endif
+          +static GBARECOMP_STACK_TLS std::uintptr_t g_stack_guard_lo = 0;
+           // Critical tier: fires even inside a live IRQ handler (which normally gates the
+           // guard off) when the stack is so low that the handler cannot possibly complete
+           // anyway. Covers the stuck-nest-depth state (g_irq_nest_depth never returns to
+           // 0 after a guest-return/IRQ interleave), where the primary gate would
            // otherwise leave the nesting unbounded.
-           static thread_local std::uintptr_t g_stack_guard_crit_lo = 0;
+          -static thread_local std::uintptr_t g_stack_guard_crit_lo = 0;
+          +static GBARECOMP_STACK_TLS std::uintptr_t g_stack_guard_crit_lo = 0;
            
           -#if defined(__ANDROID__)
           +#if defined(__ANDROID__) || defined(GBARECOMP_IOS_HOST)
            namespace {
            struct StackedCall {
                int (*entry)(int, char**) = nullptr;
-          @@ -61,7 +65,7 @@ void* run_stacked(void* arg) {
+          @@ -61,7 +70,7 @@ void* run_stacked(void* arg) {
            
            int mobile_run_with_stack(int (*entry)(int, char**), int argc, char** argv,
                                      std::size_t stack_bytes) {
@@ -1633,7 +1680,7 @@ jobs:
                StackedCall call;
                call.entry = entry;
                call.argc = argc;
-          @@ -123,6 +127,18 @@ void host_stack_guard_arm_current(std::size_t reserve_bytes) {
+          @@ -123,6 +132,18 @@ void host_stack_guard_arm_current(std::size_t reserve_bytes) {
                    }
                    pthread_attr_destroy(&attr);
                }
