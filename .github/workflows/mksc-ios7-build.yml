@@ -102,7 +102,7 @@ jobs:
               gbarecomp_recompile_core gbarecomp_heal_gate)
           if(APPLE)
               target_link_libraries(MKSCLegacy PRIVATE "-framework UIKit" "-framework Foundation" "-framework CoreGraphics"
-                  "-framework QuartzCore" "-framework AudioToolbox" "-framework GameController")
+                  "-framework QuartzCore" "-framework AudioToolbox" "-framework AVFoundation" "-framework GameController")
           endif()
           MKSC_EOF_1
       - name: Embed ios-legacy/Resources/Info.plist
