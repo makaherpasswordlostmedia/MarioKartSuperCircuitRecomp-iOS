@@ -71,6 +71,8 @@ jobs:
           set(GBARECOMP_WEB_HOST OFF CACHE BOOL "" FORCE)
           set(GBARECOMP_IOS_HOST_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/host/host_window_ios.cpp" CACHE FILEPATH "" FORCE)
           set(GBARECOMP_IOS_HOST_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/host" CACHE PATH "" FORCE)
+          # Must reach EVERY gbarecomp library (armv4t/gba/runtime): they pick the no-TLS / iOS code paths from it.
+          add_compile_definitions(GBARECOMP_IOS_HOST=1)
           add_subdirectory("${GBARECOMP_ROOT}" gbarecomp_build EXCLUDE_FROM_ALL)
 
           file(GLOB GAME_GENERATED_SOURCES CONFIGURE_DEPENDS
