@@ -1599,51 +1599,6 @@ jobs:
                target_sources(gbarecomp_runtime PRIVATE src/runtime/host_window_web.cpp)
                target_compile_definitions(gbarecomp_runtime PUBLIC GBARECOMP_WEB_HOST=1)
                message(STATUS "gbarecomp: host_backend=web")
-          diff --git a/external/arm-recomp-core b/external/arm-recomp-core
-          deleted file mode 160000
-          index 63dd32d..0000000
-          --- a/external/arm-recomp-core
-          +++ /dev/null
-          @@ -1 +0,0 @@
-          -Subproject commit 63dd32dd210a8bf18bbd11933393a7b87f9b3bf6
-          diff --git a/external/arm-recomp-core b/external/arm-recomp-core
-          new file mode 120000
-          index 0000000..32408e4
-          --- /dev/null
-          +++ b/external/arm-recomp-core
-          @@ -0,0 +1 @@
-          +../../gbarecomp/external/arm-recomp-core
-          \ No newline at end of file
-          diff --git a/external/rbengine b/external/rbengine
-          deleted file mode 160000
-          index 2a03e73..0000000
-          --- a/external/rbengine
-          +++ /dev/null
-          @@ -1 +0,0 @@
-          -Subproject commit 2a03e73693acee0fb78076ea058642c931bef12e
-          diff --git a/external/rbengine b/external/rbengine
-          new file mode 120000
-          index 0000000..0ea23cf
-          --- /dev/null
-          +++ b/external/rbengine
-          @@ -0,0 +1 @@
-          +../../gbarecomp/external/rbengine
-          \ No newline at end of file
-          diff --git a/external/recomp-net b/external/recomp-net
-          deleted file mode 160000
-          index 8c76fb6..0000000
-          --- a/external/recomp-net
-          +++ /dev/null
-          @@ -1 +0,0 @@
-          -Subproject commit 8c76fb643339144a3a84d5ba8f5defe6250dcd26
-          diff --git a/external/recomp-net b/external/recomp-net
-          new file mode 120000
-          index 0000000..c84529f
-          --- /dev/null
-          +++ b/external/recomp-net
-          @@ -0,0 +1 @@
-          +../../gbarecomp/external/recomp-net
-          \ No newline at end of file
           diff --git a/src/armv4t/runtime_arm.h b/src/armv4t/runtime_arm.h
           index a109624..58bf73d 100644
           --- a/src/armv4t/runtime_arm.h
