@@ -99,7 +99,7 @@ jobs:
           target_compile_definitions(MKSCLegacy PRIVATE GBARECOMP_IOS_HOST=1 GBARECOMP_DEFAULT_GAME_CONFIG="game.toml")
           target_compile_options(MKSCLegacy PRIVATE $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>)
           target_link_libraries(MKSCLegacy PRIVATE gbarecomp_runtime gbarecomp_debug gbarecomp_gba gbarecomp_armv4t
-              gbarecomp_recompile_core gbarecomp_rom_input gbarecomp_heal_gate)
+              gbarecomp_recompile_core gbarecomp_heal_gate)
           if(APPLE)
               target_link_libraries(MKSCLegacy PRIVATE "-framework UIKit" "-framework Foundation" "-framework CoreGraphics"
                   "-framework QuartzCore" "-framework AudioToolbox" "-framework GameController")
@@ -1317,7 +1317,7 @@ jobs:
           HostWindow::~HostWindow() { close(); }
           bool HostWindow::is_available() { return true; }
 
-          bool HostWindow::open(int, int w, int h, const char*, const char* screen, bool, bool, bool, bool, int) {
+          bool HostWindow::open(int, int w, int h, const char*, const char* screen, bool, bool, bool, bool) {
               // The shell and its CALayer are fixed at 240x160: view mods (up to 480 wide) are not offered on this build.
               if (w != kW || h != kH) { std::fprintf(stderr, "host_ios: unsupported surface %dx%d\n", w, h); return false; }
               runtime::ColorSettings cs;
@@ -1431,7 +1431,6 @@ jobs:
           #endif
           void HostWindow::configure_touch(bool, std::uint32_t, int, bool) {}
           void HostWindow::set_touch_config_dir(const char*) {}
-          bool HostWindow::touch_controls_available() const { return false; }
           bool HostWindow::touch_pad_visible() const { return false; }
           void HostWindow::set_touch_pad_visible(bool) {}
           void HostWindow::set_view_margins(std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {}
@@ -1581,10 +1580,10 @@ jobs:
           mkdir -p ios-legacy/patches
           cat > ios-legacy/patches/gbarecomp-ios-host.patch <<'MKSC_EOF_26'
           diff --git a/CMakeLists.txt b/CMakeLists.txt
-          index d0e07b7..20aeee6 100644
+          index 4e8915a..12cf7d7 100644
           --- a/CMakeLists.txt
           +++ b/CMakeLists.txt
-          @@ -577,7 +577,14 @@ endif()
+          @@ -563,7 +563,14 @@ endif()
            if(EMSCRIPTEN AND GBARECOMP_RUNTIME_UI_ROOT)
                message(FATAL_ERROR "The SDL_Renderer2 runtime UI is unavailable on wasm; use the HTML host controls")
            endif()
@@ -1600,8 +1599,53 @@ jobs:
                target_sources(gbarecomp_runtime PRIVATE src/runtime/host_window_web.cpp)
                target_compile_definitions(gbarecomp_runtime PUBLIC GBARECOMP_WEB_HOST=1)
                message(STATUS "gbarecomp: host_backend=web")
+          diff --git a/external/arm-recomp-core b/external/arm-recomp-core
+          deleted file mode 160000
+          index 63dd32d..0000000
+          --- a/external/arm-recomp-core
+          +++ /dev/null
+          @@ -1 +0,0 @@
+          -Subproject commit 63dd32dd210a8bf18bbd11933393a7b87f9b3bf6
+          diff --git a/external/arm-recomp-core b/external/arm-recomp-core
+          new file mode 120000
+          index 0000000..32408e4
+          --- /dev/null
+          +++ b/external/arm-recomp-core
+          @@ -0,0 +1 @@
+          +../../gbarecomp/external/arm-recomp-core
+          \ No newline at end of file
+          diff --git a/external/rbengine b/external/rbengine
+          deleted file mode 160000
+          index 2a03e73..0000000
+          --- a/external/rbengine
+          +++ /dev/null
+          @@ -1 +0,0 @@
+          -Subproject commit 2a03e73693acee0fb78076ea058642c931bef12e
+          diff --git a/external/rbengine b/external/rbengine
+          new file mode 120000
+          index 0000000..0ea23cf
+          --- /dev/null
+          +++ b/external/rbengine
+          @@ -0,0 +1 @@
+          +../../gbarecomp/external/rbengine
+          \ No newline at end of file
+          diff --git a/external/recomp-net b/external/recomp-net
+          deleted file mode 160000
+          index 8c76fb6..0000000
+          --- a/external/recomp-net
+          +++ /dev/null
+          @@ -1 +0,0 @@
+          -Subproject commit 8c76fb643339144a3a84d5ba8f5defe6250dcd26
+          diff --git a/external/recomp-net b/external/recomp-net
+          new file mode 120000
+          index 0000000..c84529f
+          --- /dev/null
+          +++ b/external/recomp-net
+          @@ -0,0 +1 @@
+          +../../gbarecomp/external/recomp-net
+          \ No newline at end of file
           diff --git a/src/armv4t/runtime_arm.h b/src/armv4t/runtime_arm.h
-          index bc00e5c..f6a8696 100644
+          index a109624..58bf73d 100644
           --- a/src/armv4t/runtime_arm.h
           +++ b/src/armv4t/runtime_arm.h
           @@ -215,7 +215,10 @@ void runtime_dispatch_miss(uint32_t target_pc);
