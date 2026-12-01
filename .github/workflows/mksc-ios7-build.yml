@@ -15,8 +15,8 @@ on:
         type: boolean
         default: false
       opt_level:
-        description: "Generated-code optimisation: Os / O1 / O2"
-        default: "Os"
+        description: "Generated-code optimisation: O2 (fastest) / O1 / Os (smallest)"
+        default: "O2"
       llvm_ref:
         description: "llvm-project tag for the armv7-ios7 libc++ (must be buildable by the Theos clang)"
         default: "llvmorg-16.0.6"
@@ -82,8 +82,8 @@ jobs:
           endif()
           set(GAME_RECOMPILED_SOURCES ${GAME_GENERATED_SOURCES})
           list(FILTER GAME_RECOMPILED_SOURCES INCLUDE REGEX "/recompiled_[0-9]+\\.cpp$")
-          # -Os: each shard is large; armv7 code size and compile memory matter more than peak speed here (override: -DMKSC_IOS_OPT=O2).
-          set(MKSC_IOS_OPT "Os" CACHE STRING "Generated CPU optimization (Os/O1/O2)")
+          # Speed first: O2 for the generated guest code (fall back with -DMKSC_IOS_OPT=Os if compile time/memory or binary size is a problem).
+          set(MKSC_IOS_OPT "O2" CACHE STRING "Generated CPU optimization (Os/O1/O2)")
           if(GAME_RECOMPILED_SOURCES)
               set_source_files_properties(${GAME_RECOMPILED_SOURCES} PROPERTIES COMPILE_OPTIONS "-${MKSC_IOS_OPT};-g0")
           endif()
@@ -91,7 +91,7 @@ jobs:
           add_executable(MKSCLegacy
               host/mksc_ios_core.cpp
               Sources/main.m Sources/AppDelegate.m Sources/MenuViewController.m Sources/GameViewController.m
-              Sources/GameView.m Sources/PadView.m Sources/MKSCSession.m Sources/MKSCLog.c Sources/MKSCAudio.c
+              Sources/GameView.m Sources/MKSCGpu.m host/mksc_gpu_sprites.c Sources/PadView.m Sources/MKSCSession.m Sources/MKSCLog.c Sources/MKSCAudio.c
               ${GAME_GENERATED_SOURCES})
           target_include_directories(MKSCLegacy PRIVATE
               "${CMAKE_CURRENT_SOURCE_DIR}/host" "${CMAKE_CURRENT_SOURCE_DIR}/Sources" "${MKSC_ROOT}/src"
@@ -102,7 +102,7 @@ jobs:
               gbarecomp_recompile_core gbarecomp_heal_gate)
           if(APPLE)
               target_link_libraries(MKSCLegacy PRIVATE "-framework UIKit" "-framework Foundation" "-framework CoreGraphics"
-                  "-framework QuartzCore" "-framework AudioToolbox" "-framework AVFoundation" "-framework GameController")
+                  "-framework QuartzCore" "-framework OpenGLES" "-framework AudioToolbox" "-framework AVFoundation" "-framework GameController")
           endif()
           MKSC_EOF_1
       - name: Embed ios-legacy/Resources/Info.plist
@@ -264,8 +264,9 @@ jobs:
           /* Where the 240x160 picture goes inside `bounds`: landscape = centred, portrait = full width below the top safe area. */
           CGRect MKSCGameRect(CGRect bounds, UIEdgeInsets safe, MKSCScaleMode mode, CGFloat screenScale);
 
-          /* Shows the core's framebuffer.  A CADisplayLink pulls mksc_copy_frame() and hands it to a CALayer as a CGImage -
-           * 240x160 is tiny, so this is cheap and needs no GL/Metal. */
+          /* Shows the core's framebuffer through OpenGL ES 2 (all armv7 iOS 7 devices have it): a CADisplayLink pulls
+           * mksc_copy_frame(), uploads it into a 240x160 BGRA texture and draws one textured quad into a CAEAGLLayer.
+           * Sharp/Integer = GL_NEAREST, Smooth = GL_LINEAR. */
           @interface GameView : UIView
           @property (nonatomic) MKSCScaleMode scaleMode;     /* persisted in NSUserDefaults */
           - (void)start;
@@ -279,7 +280,12 @@ jobs:
           cat > ios-legacy/Sources/GameView.m <<'MKSC_EOF_7'
           #import "GameView.h"
           #import <QuartzCore/QuartzCore.h>
+          #import <OpenGLES/EAGL.h>
+          #import <OpenGLES/EAGLDrawable.h>
+          #import <OpenGLES/ES2/gl.h>
+          #import <OpenGLES/ES2/glext.h>
           #include "mksc_host.h"
+          #import "MKSCGpu.h"
 
           /* iOS 7: no safe-area insets; the status bar is hidden, so `safe` is normally zero. */
           CGRect MKSCGameRect(CGRect b, UIEdgeInsets safe, MKSCScaleMode mode, CGFloat sc) {
@@ -294,64 +300,133 @@ jobs:
               return CGRectMake(x, y, w, h);
           }
 
+          static const char *kVS =
+              "attribute vec2 aPos;\n"
+              "attribute vec2 aUV;\n"
+              "varying mediump vec2 vUV;\n"
+              "void main() { vUV = aUV; gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+          static const char *kFS =
+              "varying mediump vec2 vUV;\n"
+              "uniform sampler2D uTex;\n"
+              "void main() { gl_FragColor = vec4(texture2D(uTex, vUV).rgb, 1.0); }\n";
+
+          static GLuint Compile(GLenum type, const char *src) {
+              GLuint s = glCreateShader(type);
+              glShaderSource(s, 1, &src, NULL);
+              glCompileShader(s);
+              GLint ok = 0;
+              glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+              if (!ok) { char log[512]; glGetShaderInfoLog(s, sizeof log, NULL, log); NSLog(@"mksc: shader: %s", log); glDeleteShader(s); return 0; }
+              return s;
+          }
+
           @implementation GameView {
-              CALayer *_screen;
-              CGContextRef _ctx;
+              EAGLContext *_gl;
+              GLuint _fbo, _rbo, _tex, _prog;
+              GLint _bufW, _bufH;
+              BOOL _fbDirty, _redraw, _glReady;
               CADisplayLink *_link;
               int _lastFrame;
+              uint32_t _px[240 * 160];
+              MKSCGpu *_gpuR;          /* non-nil: GPU video path (the core's CPU rasteriser is off) */
           }
+
+          + (Class)layerClass { return [CAEAGLLayer class]; }
 
           - (instancetype)initWithFrame:(CGRect)frame {
               if ((self = [super initWithFrame:frame])) {
                   self.backgroundColor = [UIColor blackColor];
                   self.opaque = YES;
-                  _screen = [CALayer layer];
-                  _screen.opaque = YES;
-                  _screen.backgroundColor = [UIColor blackColor].CGColor;
-                  _screen.contentsGravity = kCAGravityResize;
-                  [self.layer addSublayer:_screen];
-
-                  CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-                  _ctx = CGBitmapContextCreate(NULL, 240, 160, 8, 240 * 4, cs, kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst);
-                  CGColorSpaceRelease(cs);
-
+                  self.contentScaleFactor = [UIScreen mainScreen].scale;
+                  CAEAGLLayer *l = (CAEAGLLayer *)self.layer;
+                  l.opaque = YES;
+                  l.drawableProperties = [NSDictionary dictionaryWithObjectsAndKeys:
+                      [NSNumber numberWithBool:NO], kEAGLDrawablePropertyRetainedBacking,
+                      kEAGLColorFormatRGBA8, kEAGLDrawablePropertyColorFormat, nil];
                   _lastFrame = -1;
+                  _fbDirty = YES;
                   _scaleMode = (MKSCScaleMode)[[NSUserDefaults standardUserDefaults] integerForKey:@"mksc.scale"];
-                  [self applyFilter];
+                  _gl = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES2];
+                  if (!_gl) NSLog(@"mksc: OpenGL ES 2 context unavailable");
               }
               return self;
           }
 
           - (void)dealloc {
               [_link invalidate];
-              if (_ctx) CGContextRelease(_ctx);
+              if (_gl) {
+                  [EAGLContext setCurrentContext:_gl];
+                  if (_tex) glDeleteTextures(1, &_tex);
+                  if (_prog) glDeleteProgram(_prog);
+                  if (_fbo) glDeleteFramebuffers(1, &_fbo);
+                  if (_rbo) glDeleteRenderbuffers(1, &_rbo);
+                  [EAGLContext setCurrentContext:nil];
+              }
+          }
+
+          /* one-time GL objects; the context must be current */
+          - (BOOL)setupGL {
+              if (_glReady) return YES;
+              GLuint vs = Compile(GL_VERTEX_SHADER, kVS), fs = Compile(GL_FRAGMENT_SHADER, kFS);
+              if (!vs || !fs) return NO;
+              _prog = glCreateProgram();
+              glAttachShader(_prog, vs); glAttachShader(_prog, fs);
+              glBindAttribLocation(_prog, 0, "aPos");
+              glBindAttribLocation(_prog, 1, "aUV");
+              glLinkProgram(_prog);
+              glDeleteShader(vs); glDeleteShader(fs);
+              GLint ok = 0;
+              glGetProgramiv(_prog, GL_LINK_STATUS, &ok);
+              if (!ok) { NSLog(@"mksc: GL program link failed"); return NO; }
+
+              glGenTextures(1, &_tex);
+              glBindTexture(GL_TEXTURE_2D, _tex);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+              /* APPLE_texture_format_BGRA8888: the core hands us 0x00RRGGBB little-endian = bytes B,G,R,x */
+              glTexImage2D(GL_TEXTURE_2D, 0, GL_BGRA_EXT, 240, 160, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, NULL);
+              [self applyFilter];
+
+              if (mksc_gpu_is_enabled()) {
+                  _gpuR = [[MKSCGpu alloc] init];
+                  if (!_gpuR.ready) { NSLog(@"mksc: GPU renderer failed to initialise"); _gpuR = nil; }
+                  [self applyFilter];
+              }
+              glGenFramebuffers(1, &_fbo);
+              glGenRenderbuffers(1, &_rbo);
+              glDisable(GL_DEPTH_TEST);
+              glDisable(GL_BLEND);
+              _glReady = YES;
+              return YES;
           }
 
           - (void)applyFilter {
-              NSString *f = (_scaleMode == MKSCScaleSmooth) ? kCAFilterLinear : kCAFilterNearest;
-              _screen.magnificationFilter = f;
-              _screen.minificationFilter = f;
+              if (!_tex || !_gl) return;
+              [EAGLContext setCurrentContext:_gl];
+              GLint f = (_scaleMode == MKSCScaleSmooth) ? GL_LINEAR : GL_NEAREST;
+              GLuint tex = _gpuR ? _gpuR.outputTexture : _tex;
+              glBindTexture(GL_TEXTURE_2D, tex);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
           }
 
           - (void)setScaleMode:(MKSCScaleMode)m {
               _scaleMode = m;
               [[NSUserDefaults standardUserDefaults] setInteger:m forKey:@"mksc.scale"];
               [self applyFilter];
+              _redraw = YES;
               [self setNeedsLayout];
           }
 
           - (void)layoutSubviews {
               [super layoutSubviews];
-              CGFloat sc = self.window.screen.scale ?: [UIScreen mainScreen].scale;
-              CGRect r = MKSCGameRect(self.bounds, UIEdgeInsetsZero, _scaleMode, sc);
-              [CATransaction begin];
-              [CATransaction setDisableActions:YES];
-              _screen.frame = r;
-              [CATransaction commit];
+              _fbDirty = YES;      /* renderbuffer is re-attached to the layer on the next tick (context current there) */
+              _redraw = YES;
           }
 
           - (void)start {
               if (_link) return;
+              _redraw = YES;
               _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
               _link.frameInterval = 1;              /* preferredFramesPerSecond is iOS 10+ */
               [_link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
@@ -362,19 +437,72 @@ jobs:
               _link = nil;
           }
 
+          - (BOOL)attachDrawable {
+              glBindFramebuffer(GL_FRAMEBUFFER, _fbo);
+              glBindRenderbuffer(GL_RENDERBUFFER, _rbo);
+              if (![_gl renderbufferStorage:GL_RENDERBUFFER fromDrawable:(CAEAGLLayer *)self.layer]) return NO;
+              glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, _rbo);
+              glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_WIDTH, &_bufW);
+              glGetRenderbufferParameteriv(GL_RENDERBUFFER, GL_RENDERBUFFER_HEIGHT, &_bufH);
+              return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && _bufW > 0 && _bufH > 0;
+          }
+
           - (void)tick:(CADisplayLink *)link {
-              uint32_t *px = (uint32_t *)CGBitmapContextGetData(_ctx);
-              if (!px) return;
-              int f = mksc_copy_frame(px);
-              if (f == _lastFrame) return;
-              _lastFrame = f;
-              CGImageRef img = CGBitmapContextCreateImage(_ctx);
-              if (!img) return;
-              [CATransaction begin];
-              [CATransaction setDisableActions:YES];
-              _screen.contents = (__bridge id)img;
-              [CATransaction commit];
-              CGImageRelease(img);
+              /* GL calls from the background kill the app on iOS */
+              if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
+              if (!_gl || self.bounds.size.width < 1) return;
+              [EAGLContext setCurrentContext:_gl];
+              if (![self setupGL]) return;
+
+              if (_fbDirty) {
+                  self.contentScaleFactor = self.window.screen.scale ?: [UIScreen mainScreen].scale;
+                  if (![self attachDrawable]) return;
+                  _fbDirty = NO; _redraw = YES;
+              }
+
+              BOOL fresh;
+              if (_gpuR) {
+                  fresh = [_gpuR renderNewFrame];
+              } else {
+                  int f = mksc_copy_frame(_px);
+                  fresh = (f != _lastFrame) && f >= 0;
+                  if (fresh) {
+                      _lastFrame = f;
+                      glBindTexture(GL_TEXTURE_2D, _tex);
+                      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 240, 160, GL_BGRA_EXT, GL_UNSIGNED_BYTE, _px);
+                  }
+              }
+              if (!fresh && !_redraw) return;
+              _redraw = NO;
+
+              CGFloat sc = self.contentScaleFactor;
+              CGRect r = MKSCGameRect(self.bounds, UIEdgeInsetsZero, _scaleMode, sc);
+              /* points -> NDC */
+              GLfloat bw = (GLfloat)self.bounds.size.width, bh = (GLfloat)self.bounds.size.height;
+              GLfloat x0 = (GLfloat)(r.origin.x / bw * 2.0 - 1.0), x1 = (GLfloat)((r.origin.x + r.size.width) / bw * 2.0 - 1.0);
+              GLfloat y1 = (GLfloat)(1.0 - r.origin.y / bh * 2.0), y0 = (GLfloat)(1.0 - (r.origin.y + r.size.height) / bh * 2.0);
+              const GLfloat quad[16] = {
+                  x0, y0, 0.f, 1.f,
+                  x1, y0, 1.f, 1.f,
+                  x0, y1, 0.f, 0.f,
+                  x1, y1, 1.f, 0.f,
+              };
+
+              glBindFramebuffer(GL_FRAMEBUFFER, _fbo);
+              glViewport(0, 0, _bufW, _bufH);
+              glClearColor(0.f, 0.f, 0.f, 1.f);
+              glClear(GL_COLOR_BUFFER_BIT);
+              glUseProgram(_prog);
+              glActiveTexture(GL_TEXTURE0);
+              glBindTexture(GL_TEXTURE_2D, _gpuR ? _gpuR.outputTexture : _tex);
+              glUniform1i(glGetUniformLocation(_prog, "uTex"), 0);
+              glEnableVertexAttribArray(0);
+              glEnableVertexAttribArray(1);
+              glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), quad);
+              glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), quad + 2);
+              glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+              glBindRenderbuffer(GL_RENDERBUFFER, _rbo);
+              [_gl presentRenderbuffer:GL_RENDERBUFFER];
           }
 
           @end
@@ -600,11 +728,261 @@ jobs:
           #endif
           #endif
           MKSC_EOF_11
+      - name: Embed ios-legacy/Sources/MKSCGpu.h
+        run: |
+          set -euo pipefail
+          mkdir -p ios-legacy/Sources
+          cat > ios-legacy/Sources/MKSCGpu.h <<'MKSC_EOF_12'
+          #import <Foundation/Foundation.h>
+          #import <OpenGLES/ES2/gl.h>
+
+          /* GPU video path: composes the GBA picture from per-scanline PPU state (see mksc_gpu_take) with two passes:
+           *   1. sprites  -> 240x160 RGBA "OBJ" texture (one draw call, 128 quads max)
+           *   2. composite-> 240x160 RGBA output texture (backgrounds, windows, blending, screen colour LUT)
+           * All of it is GLSL ES 1.00 with float-emulated integer math, verified bit-exact against the CPU renderer in a
+           * WebGL1 rig (except overlap of a semi-transparent sprite over another sprite, which the CPU renderer itself
+           * does not blend). Must be used with its EAGLContext current. */
+          @interface MKSCGpu : NSObject
+          /* Compiles the shaders in a throw-away context; NO means "use the CPU path". Cached after the first call. */
+          + (BOOL)supported;
+          - (instancetype)init;                  /* context must be current; check `ready` */
+          @property (nonatomic, readonly) BOOL ready;
+          @property (nonatomic, readonly) GLuint outputTexture;
+          /* Takes the newest finished frame (if any) and renders it. YES = outputTexture holds a new picture. */
+          - (BOOL)renderNewFrame;
+          @end
+          MKSC_EOF_12
+      - name: Embed ios-legacy/Sources/MKSCGpu.m
+        run: |
+          set -euo pipefail
+          mkdir -p ios-legacy/Sources
+          cat > ios-legacy/Sources/MKSCGpu.m <<'MKSC_EOF_13'
+          #import "MKSCGpu.h"
+          #import <OpenGLES/EAGL.h>
+          #import <OpenGLES/ES2/glext.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include "mksc_host.h"
+          #include "mksc_gpu_sprites.h"
+          #include "MKSCShaders.h"
+
+          static GLuint CompileSh(GLenum type, const char *src) {
+              GLuint s = glCreateShader(type);
+              glShaderSource(s, 1, &src, NULL);
+              glCompileShader(s);
+              GLint ok = 0;
+              glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+              if (!ok) { char log[1024]; glGetShaderInfoLog(s, sizeof log, NULL, log); NSLog(@"mksc: gpu shader: %s", log); glDeleteShader(s); return 0; }
+              return s;
+          }
+
+          static GLuint LinkProg(const char *vs, const char *fs, const char *const *attrs, int nattrs) {
+              GLuint v = CompileSh(GL_VERTEX_SHADER, vs), f = CompileSh(GL_FRAGMENT_SHADER, fs);
+              if (!v || !f) { if (v) glDeleteShader(v); if (f) glDeleteShader(f); return 0; }
+              GLuint p = glCreateProgram();
+              glAttachShader(p, v); glAttachShader(p, f);
+              for (int i = 0; i < nattrs; ++i) glBindAttribLocation(p, (GLuint)i, attrs[i]);
+              glLinkProgram(p);
+              glDeleteShader(v); glDeleteShader(f);
+              GLint ok = 0;
+              glGetProgramiv(p, GL_LINK_STATUS, &ok);
+              if (!ok) { char log[1024]; glGetProgramInfoLog(p, sizeof log, NULL, log); NSLog(@"mksc: gpu link: %s", log); glDeleteProgram(p); return 0; }
+              return p;
+          }
+
+          static const char *const kSprAttrs[6] = {"aPos", "aP0", "aP1", "aP2", "aP3", "aP4"};
+          static const char *const kCompAttrs[1] = {"aPos"};
+
+          static GLuint NewTex(GLsizei w, GLsizei h, GLenum fmt) {
+              GLuint t = 0;
+              glGenTextures(1, &t);
+              glBindTexture(GL_TEXTURE_2D, t);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+              glTexImage2D(GL_TEXTURE_2D, 0, fmt, w, h, 0, fmt, GL_UNSIGNED_BYTE, NULL);
+              return t;
+          }
+
+          static int g_supported = -1;
+
+          @implementation MKSCGpu {
+              GLuint _pSpr, _pComp;
+              GLuint _tVram, _tPal, _tIo, _tLut, _tObj, _tOut;
+              GLuint _fObj, _fOut;
+              BOOL _lutDone, _ready;
+              GLint _uSprVram, _uSprPal, _uSprVary, _uSprWin;
+              GLint _uCVram, _uCPal, _uCIo, _uCLut, _uCObj, _uCVary;
+              float *_mainV, *_winV;
+              BOOL _vary;
+          }
+
+          + (BOOL)supported {
+              if (g_supported >= 0) return g_supported == 1;
+              g_supported = 0;
+              EAGLContext *c = [[EAGLContext alloc] initWithAPI:kEAGLRenderingAPIOpenGLES2];
+              if (!c) return NO;
+              EAGLContext *prev = [EAGLContext currentContext];
+              [EAGLContext setCurrentContext:c];
+              GLint range[2] = {0, 0}, prec = 0;
+              glGetShaderPrecisionFormat(GL_FRAGMENT_SHADER, GL_HIGH_FLOAT, range, &prec);
+              GLint maxTex = 0;
+              glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTex);
+              BOOL ok = (prec >= 23 && maxTex >= 512);          /* needs a real fp32 fragment pipeline: integer math rides on it */
+              if (ok) {
+                  MKSCGpu *g = [[MKSCGpu alloc] init];
+                  ok = g.ready;
+              }
+              [EAGLContext setCurrentContext:prev];
+              g_supported = ok ? 1 : 0;
+              NSLog(@"mksc: GPU video path %@ (highp precision bits=%d)", ok ? @"available" : @"unavailable, using CPU path", (int)prec);
+              return ok;
+          }
+
+          - (instancetype)init {
+              if ((self = [super init])) {
+                  _pSpr = LinkProg(kSpriteVS, kSpriteFS, kSprAttrs, 6);
+                  _pComp = LinkProg(kCompVS, kCompFS, kCompAttrs, 1);
+                  if (!_pSpr || !_pComp) return self;
+                  _uSprVram = glGetUniformLocation(_pSpr, "uVram"); _uSprPal = glGetUniformLocation(_pSpr, "uPal");
+                  _uSprVary = glGetUniformLocation(_pSpr, "uPalVary"); _uSprWin = glGetUniformLocation(_pSpr, "uWinPass");
+                  _uCVram = glGetUniformLocation(_pComp, "uVram"); _uCPal = glGetUniformLocation(_pComp, "uPal");
+                  _uCIo = glGetUniformLocation(_pComp, "uIo"); _uCLut = glGetUniformLocation(_pComp, "uLut");
+                  _uCObj = glGetUniformLocation(_pComp, "uObj"); _uCVary = glGetUniformLocation(_pComp, "uPalVary");
+                  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                  _tVram = NewTex(512, 192, GL_LUMINANCE);
+                  _tPal = NewTex(512, 160, GL_LUMINANCE_ALPHA);
+                  _tIo = NewTex(128, 160, GL_LUMINANCE);
+                  _tLut = NewTex(256, 128, GL_RGB);
+                  _tObj = NewTex(240, 160, GL_RGBA);
+                  _tOut = NewTex(240, 160, GL_RGBA);
+                  glGenFramebuffers(1, &_fObj); glGenFramebuffers(1, &_fOut);
+                  glBindFramebuffer(GL_FRAMEBUFFER, _fObj);
+                  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, _tObj, 0);
+                  BOOL a = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+                  glBindFramebuffer(GL_FRAMEBUFFER, _fOut);
+                  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, _tOut, 0);
+                  BOOL b = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+                  glClearColor(0, 0, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+                  _mainV = (float *)malloc(sizeof(float) * MKSC_SPR_MAXVERTS * MKSC_SPR_FLOATS);
+                  _winV = (float *)malloc(sizeof(float) * MKSC_SPR_MAXVERTS * MKSC_SPR_FLOATS);
+                  _ready = a && b && _mainV && _winV;
+              }
+              return self;
+          }
+
+          - (BOOL)ready { return _ready; }
+          - (GLuint)outputTexture { return _tOut; }
+
+          - (void)dealloc {
+              GLuint t[6] = {_tVram, _tPal, _tIo, _tLut, _tObj, _tOut};
+              glDeleteTextures(6, t);
+              if (_fObj) glDeleteFramebuffers(1, &_fObj);
+              if (_fOut) glDeleteFramebuffers(1, &_fOut);
+              if (_pSpr) glDeleteProgram(_pSpr);
+              if (_pComp) glDeleteProgram(_pComp);
+              free(_mainV); free(_winV);
+          }
+
+          static void BindAttribs(const float *v, GLsizei stride) {
+              glEnableVertexAttribArray(0);
+              glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, stride, v);
+              for (int k = 0; k < 5; ++k) {
+                  glEnableVertexAttribArray((GLuint)(k + 1));
+                  glVertexAttribPointer((GLuint)(k + 1), 4, GL_FLOAT, GL_FALSE, stride, v + 2 + 4 * k);
+              }
+          }
+
+          - (BOOL)renderNewFrame {
+              if (!_ready) return NO;
+              int flags = 0;
+              const MKSCGpuFrame *f = mksc_gpu_take(&flags);
+              if (!f) return NO;
+
+              glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+              glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_SCISSOR_TEST);
+              if (!_lutDone) {
+                  uint8_t *lut = (uint8_t *)malloc(32768 * 3);
+                  if (lut) {
+                      mksc_gpu_lut(lut);
+                      glBindTexture(GL_TEXTURE_2D, _tLut);
+                      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 128, GL_RGB, GL_UNSIGNED_BYTE, lut);
+                      free(lut); _lutDone = YES;
+                  }
+              }
+              if (flags & 1) {
+                  glBindTexture(GL_TEXTURE_2D, _tVram);
+                  glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 512, 192, GL_LUMINANCE, GL_UNSIGNED_BYTE, f->vram);
+              }
+              _vary = (flags & 2) != 0;
+              glBindTexture(GL_TEXTURE_2D, _tPal);
+              glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 512, _vary ? 160 : 1, GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE, f->pal);
+              glBindTexture(GL_TEXTURE_2D, _tIo);
+              glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 128, 160, GL_LUMINANCE, GL_UNSIGNED_BYTE, f->line);
+
+              /* frame-level DISPCNT for the sprite builder: line 0, with OBJ / OBJ-window enable seen on any line */
+              int dc = f->line[0][0x60] | (f->line[0][0x61] << 8), orbits = 0;
+              for (int y = 0; y < 160; ++y) orbits |= f->line[y][0x61];
+              dc |= (orbits & 0x90) << 8;
+              int mc = 0, wc = 0;
+              mksc_build_sprites(f->oam, dc, _mainV, &mc, _winV, &wc);
+
+              /* pass 1: sprites */
+              glBindFramebuffer(GL_FRAMEBUFFER, _fObj);
+              glViewport(0, 0, 240, 160);
+              glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+              glClearColor(0, 0, 0, 0); glClear(GL_COLOR_BUFFER_BIT);
+              if (mc > 0 || wc > 0) {
+                  glUseProgram(_pSpr);
+                  glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, _tVram);
+                  glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, _tPal);
+                  glUniform1i(_uSprVram, 0); glUniform1i(_uSprPal, 1);
+                  glUniform1f(_uSprVary, _vary ? 1.0f : 0.0f);
+                  glBindBuffer(GL_ARRAY_BUFFER, 0);
+                  const GLsizei stride = (GLsizei)(MKSC_SPR_FLOATS * sizeof(float));
+                  if (wc > 0) {
+                      glUniform1f(_uSprWin, 1.0f);
+                      glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+                      BindAttribs(_winV, stride);
+                      glDrawArrays(GL_TRIANGLES, 0, wc);
+                  }
+                  if (mc > 0) {
+                      glUniform1f(_uSprWin, 0.0f);
+                      glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+                      BindAttribs(_mainV, stride);
+                      glDrawArrays(GL_TRIANGLES, 0, mc);
+                  }
+                  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                  for (GLuint k = 0; k < 6; ++k) glDisableVertexAttribArray(k);
+              }
+
+              /* pass 2: composite */
+              static const GLfloat quad[12] = {-1, -1, 1, -1, -1, 1, 1, -1, 1, 1, -1, 1};
+              glBindFramebuffer(GL_FRAMEBUFFER, _fOut);
+              glUseProgram(_pComp);
+              glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, _tVram);
+              glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, _tPal);
+              glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, _tIo);
+              glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, _tLut);
+              glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_2D, _tObj);
+              glUniform1i(_uCVram, 0); glUniform1i(_uCPal, 1); glUniform1i(_uCIo, 2); glUniform1i(_uCLut, 3); glUniform1i(_uCObj, 4);
+              glUniform1f(_uCVary, _vary ? 1.0f : 0.0f);
+              glEnableVertexAttribArray(0);
+              glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+              glDrawArrays(GL_TRIANGLES, 0, 6);
+              glDisableVertexAttribArray(0);
+              glActiveTexture(GL_TEXTURE0);
+              return YES;
+          }
+
+          @end
+          MKSC_EOF_13
       - name: Embed ios-legacy/Sources/MKSCLog.c
         run: |
           set -euo pipefail
           mkdir -p ios-legacy/Sources
-          cat > ios-legacy/Sources/MKSCLog.c <<'MKSC_EOF_12'
+          cat > ios-legacy/Sources/MKSCLog.c <<'MKSC_EOF_14'
           #include "MKSCLog.h"
           #include "mksc_host.h"
           #include <fcntl.h>
@@ -643,12 +1021,12 @@ jobs:
               sigaction(SIGILL, &sa, NULL);
               fprintf(stderr, "mksc: log opened (%s)\n", path);
           }
-          MKSC_EOF_12
+          MKSC_EOF_14
       - name: Embed ios-legacy/Sources/MKSCLog.h
         run: |
           set -euo pipefail
           mkdir -p ios-legacy/Sources
-          cat > ios-legacy/Sources/MKSCLog.h <<'MKSC_EOF_13'
+          cat > ios-legacy/Sources/MKSCLog.h <<'MKSC_EOF_15'
           #ifndef MKSC_LOG_H
           #define MKSC_LOG_H
           #ifdef __cplusplus
@@ -661,12 +1039,12 @@ jobs:
           }
           #endif
           #endif
-          MKSC_EOF_13
+          MKSC_EOF_15
       - name: Embed ios-legacy/Sources/MKSCSession.h
         run: |
           set -euo pipefail
           mkdir -p ios-legacy/Sources
-          cat > ios-legacy/Sources/MKSCSession.h <<'MKSC_EOF_14'
+          cat > ios-legacy/Sources/MKSCSession.h <<'MKSC_EOF_16'
           #import <Foundation/Foundation.h>
 
           NS_ASSUME_NONNULL_BEGIN
@@ -697,14 +1075,15 @@ jobs:
           @end
 
           NS_ASSUME_NONNULL_END
-          MKSC_EOF_14
+          MKSC_EOF_16
       - name: Embed ios-legacy/Sources/MKSCSession.m
         run: |
           set -euo pipefail
           mkdir -p ios-legacy/Sources
-          cat > ios-legacy/Sources/MKSCSession.m <<'MKSC_EOF_15'
+          cat > ios-legacy/Sources/MKSCSession.m <<'MKSC_EOF_17'
           #import "MKSCSession.h"
           #include "mksc_host.h"
+          #import "MKSCGpu.h"
 
           /* Mario Kart: Super Circuit, USA, revision 0: game code AMKE. The runtime itself verifies SHA-1 (9d327c03...). */
           #define MKSC_EXPECT_CODE "AMKE"
@@ -790,6 +1169,8 @@ jobs:
               NSString *dst = [_documentsPath stringByAppendingPathComponent:@"game.toml"];
               if (toml) { [NSFileManager.defaultManager removeItemAtPath:dst error:nil]; [NSFileManager.defaultManager copyItemAtPath:toml toPath:dst error:nil]; }
 
+              /* GPU video path unless the shaders are not usable here (or `defaults write mksc.cpu 1` forces the CPU path) */
+              mksc_gpu_enable(([MKSCGpu supported] && ![[NSUserDefaults standardUserDefaults] boolForKey:@"mksc.cpu"]) ? 1 : 0);
               int rc = mksc_start(_romPath.fileSystemRepresentation, _biosPath.fileSystemRepresentation,
                                   _savePath.fileSystemRepresentation, _documentsPath.fileSystemRepresentation);
               if (rc != 0) return [NSString stringWithFormat:@"The game failed to start: %s", mksc_last_error()];
@@ -818,21 +1199,378 @@ jobs:
           - (void)setPadKeys:(uint16_t)k { _padKeys = k; [self pushKeys]; }
 
           @end
-          MKSC_EOF_15
+          MKSC_EOF_17
+      - name: Embed ios-legacy/Sources/MKSCShaders.h
+        run: |
+          set -euo pipefail
+          mkdir -p ios-legacy/Sources
+          cat > ios-legacy/Sources/MKSCShaders.h <<'MKSC_EOF_18'
+          /* GENERATED by shaders/gen_header.py - do not edit. */
+          #ifndef MKSC_SHADERS_H
+          #define MKSC_SHADERS_H
+          static const char *kSpriteVS =
+              "attribute vec2 aPos;\n"
+              "attribute vec4 aP0;\n"
+              "attribute vec4 aP1;\n"
+              "attribute vec4 aP2;\n"
+              "attribute vec4 aP3;\n"
+              "attribute vec4 aP4;\n"
+              "varying vec4 v1;\n"
+              "varying vec4 v2;\n"
+              "varying vec4 v3;\n"
+              "varying vec4 v4;\n"
+              "varying vec4 v0;\n"
+              "void main() {\n"
+              "    v0 = aP0; v1 = aP1; v2 = aP2; v3 = aP3; v4 = aP4;\n"
+              "    gl_Position = vec4(aPos.x / 120.0 - 1.0, aPos.y / 80.0 - 1.0, 0.0, 1.0);\n"
+              "}\n";
+          static const char *kSpriteFS =
+              "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+              "precision highp float;\n"
+              "#else\n"
+              "precision mediump float;\n"
+              "#endif\n"
+              "// v0 = (sx, sy, bw, bh)  v1 = (sw, sh, affine, 0)  v2 = (pa, pb, pc, pd)\n"
+              "// v3 = (tile, palbank, color256, mapping1d)  v4 = (hflip, vflip, prio, semi)\n"
+              "varying vec4 v0;\n"
+              "varying vec4 v1;\n"
+              "varying vec4 v2;\n"
+              "varying vec4 v3;\n"
+              "varying vec4 v4;\n"
+              "uniform sampler2D uVram;   // 512x192 LUMINANCE, byte addressed\n"
+              "uniform sampler2D uPal;    // 512x160 LUMINANCE_ALPHA, one row per scanline (BG 0..255, OBJ 256..511)\n"
+              "uniform float uPalVary;    // 0: every line uses row 0\n"
+              "uniform float uWinPass;    // 1: write only the OBJ-window flag\n"
+              "\n"
+              "float vb(float a) {\n"
+              "    float row = floor(a / 512.0);\n"
+              "    float col = a - row * 512.0;\n"
+              "    return floor(texture2D(uVram, vec2((col + 0.5) / 512.0, (row + 0.5) / 192.0)).r * 255.0 + 0.5);\n"
+              "}\n"
+              "float pal16(float e, float line) {\n"
+              "    vec4 t = texture2D(uPal, vec2((e + 0.5) / 512.0, (line * uPalVary + 0.5) / 160.0));\n"
+              "    return floor(t.r * 255.0 + 0.5) + 256.0 * floor(t.a * 255.0 + 0.5);\n"
+              "}\n"
+              "void main() {\n"
+              "    vec2 pix = floor(gl_FragCoord.xy);\n"
+              "    float sx = floor(v0.x + 0.5), sy = floor(v0.y + 0.5);\n"
+              "    float sw = floor(v1.x + 0.5), sh = floor(v1.y + 0.5);\n"
+              "    float i = pix.x - sx;\n"
+              "    float j = pix.y - sy;\n"
+              "    float texx, texy;\n"
+              "    if (v1.z > 0.5) {\n"
+              "        float bw = floor(v0.z + 0.5), bh = floor(v0.w + 0.5);\n"
+              "        if (i < 0.0 || i >= bw || j < 0.0 || j >= bh) discard;\n"
+              "        float dx = i - floor(bw * 0.5);\n"
+              "        float dy = j - floor(bh * 0.5);\n"
+              "        float pa = floor(v2.x + 0.5), pb = floor(v2.y + 0.5), pc = floor(v2.z + 0.5), pd = floor(v2.w + 0.5);\n"
+              "        texx = floor((pa * dx + pb * dy) / 256.0) + floor(sw * 0.5);\n"
+              "        texy = floor((pc * dx + pd * dy) / 256.0) + floor(sh * 0.5);\n"
+              "        if (texx < 0.0 || texx >= sw || texy < 0.0 || texy >= sh) discard;\n"
+              "    } else {\n"
+              "        if (i < 0.0 || i >= sw || j < 0.0 || j >= sh) discard;\n"
+              "        texx = (v4.x > 0.5) ? sw - 1.0 - i : i;\n"
+              "        texy = (v4.y > 0.5) ? sh - 1.0 - j : j;\n"
+              "    }\n"
+              "    float tile = floor(v3.x + 0.5);\n"
+              "    float c256 = v3.z;\n"
+              "    float tw = sw / 8.0;\n"
+              "    float tx = floor(texx / 8.0), ty = floor(texy / 8.0);\n"
+              "    float pxt = texx - tx * 8.0, pyt = texy - ty * 8.0;\n"
+              "    float tstep = (c256 > 0.5) ? 2.0 : 1.0;\n"
+              "    float thisTile = (v3.w > 0.5) ? tile + (ty * tw + tx) * tstep : tile + ty * 32.0 + tx * tstep;\n"
+              "    float toff = 65536.0 + thisTile * 32.0;\n"
+              "    float pidx;\n"
+              "    if (c256 > 0.5) {\n"
+              "        float off = toff + pyt * 8.0 + pxt;\n"
+              "        if (off + 1.0 > 98304.0) discard;\n"
+              "        pidx = vb(off);\n"
+              "    } else {\n"
+              "        float off = toff + pyt * 4.0 + floor(pxt / 2.0);\n"
+              "        if (off + 1.0 > 98304.0) discard;\n"
+              "        float b = vb(off);\n"
+              "        float hi = floor(b / 16.0);\n"
+              "        pidx = (mod(pxt, 2.0) > 0.5) ? hi : b - hi * 16.0;\n"
+              "    }\n"
+              "    if (pidx < 0.5) discard;\n"
+              "    if (uWinPass > 0.5) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }\n"
+              "    if (c256 < 0.5) pidx += floor(v3.y + 0.5) * 16.0;\n"
+              "    float c = pal16(256.0 + pidx, pix.y);\n"
+              "    float hi = floor(c / 256.0);\n"
+              "    float flags = v4.z + 4.0 * v4.w + 8.0;\n"
+              "    gl_FragColor = vec4((c - hi * 256.0) / 255.0, hi / 255.0, flags / 255.0, 0.0);\n"
+              "}\n";
+          static const char *kCompVS =
+              "attribute vec2 aPos;\n"
+              "void main() { gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+          static const char *kCompFS =
+              "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+              "precision highp float;\n"
+              "#else\n"
+              "precision mediump float;\n"
+              "#endif\n"
+              "uniform sampler2D uVram;   // 512x192 LUMINANCE\n"
+              "uniform sampler2D uPal;    // 512x160 LUMINANCE_ALPHA\n"
+              "uniform sampler2D uIo;     // 128x160 LUMINANCE: per line IO image (0x00..0x5F) + DISPCNT at 0x60/0x61\n"
+              "uniform sampler2D uObj;    // 240x160 RGBA: sprite layer (see sprite.fs), A = OBJ-window flag\n"
+              "uniform sampler2D uLut;    // 256x128 RGB: BGR555 -> display colour\n"
+              "uniform float uPalVary;\n"
+              "\n"
+              "float L;                   // current scanline\n"
+              "float vb(float a) {\n"
+              "    float row = floor(a / 512.0);\n"
+              "    float col = a - row * 512.0;\n"
+              "    return floor(texture2D(uVram, vec2((col + 0.5) / 512.0, (row + 0.5) / 192.0)).r * 255.0 + 0.5);\n"
+              "}\n"
+              "float pal16(float e) {\n"
+              "    vec4 t = texture2D(uPal, vec2((e + 0.5) / 512.0, (L * uPalVary + 0.5) / 160.0));\n"
+              "    return floor(t.r * 255.0 + 0.5) + 256.0 * floor(t.a * 255.0 + 0.5);\n"
+              "}\n"
+              "float iob(float o) {\n"
+              "    return floor(texture2D(uIo, vec2((o + 0.5) / 128.0, (L + 0.5) / 160.0)).r * 255.0 + 0.5);\n"
+              "}\n"
+              "float io16(float o) { return iob(o) + 256.0 * iob(o + 1.0); }\n"
+              "float s16(float o) { float v = io16(o); return v >= 32768.0 ? v - 65536.0 : v; }\n"
+              "// 28-bit signed reference point split into (value >> 8, low byte): a plain float sum would lose bits above 2^24\n"
+              "vec2 s28hl(float o) {\n"
+              "    float h = iob(o + 1.0) + 256.0 * iob(o + 2.0) + 65536.0 * mod(iob(o + 3.0), 16.0);\n"
+              "    if (h >= 524288.0) h -= 1048576.0;\n"
+              "    return vec2(h, iob(o));\n"
+              "}\n"
+              "// (v >> lo) & (m-1) with d = 2^lo, m = 2^n\n"
+              "float bf(float v, float d, float m) { return mod(floor(v / d), m); }\n"
+              "\n"
+              "// candidates\n"
+              "float topC, topK, topL, topT1, topT2;\n"
+              "float secC, secK, secL, secT2, secV;\n"
+              "\n"
+              "void submit(float c, float key, float layer, float t1, float t2) {\n"
+              "    if (key < topK) {\n"
+              "        secC = topC; secK = topK; secL = topL; secT2 = topT2; secV = 1.0;\n"
+              "        topC = c; topK = key; topL = layer; topT1 = t1; topT2 = t2;\n"
+              "    } else if (key < secK) {\n"
+              "        secC = c; secK = key; secL = layer; secT2 = t2; secV = 1.0;\n"
+              "    }\n"
+              "}\n"
+              "\n"
+              "// Reads the colour of a text-mode BG pixel. Returns 0 (transparent) or colour+1 (so 0 stays unambiguous).\n"
+              "float bgText(float lay, float x) {\n"
+              "    float bgcnt = io16(8.0 + 2.0 * lay);\n"
+              "    float charBase = bf(bgcnt, 4.0, 4.0) * 16384.0;\n"
+              "    float screenBase = bf(bgcnt, 256.0, 32.0) * 2048.0;\n"
+              "    float c256 = bf(bgcnt, 128.0, 2.0);\n"
+              "    float size = bf(bgcnt, 16384.0, 4.0);\n"
+              "    float hofs = mod(io16(16.0 + 4.0 * lay), 512.0);\n"
+              "    float vofs = mod(io16(18.0 + 4.0 * lay), 512.0);\n"
+              "    float wTiles = (mod(size, 2.0) > 0.5) ? 64.0 : 32.0;\n"
+              "    float hTiles = (size >= 2.0) ? 64.0 : 32.0;\n"
+              "    float texX = mod(x + hofs, wTiles * 8.0);\n"
+              "    float texY = mod(L + vofs, hTiles * 8.0);\n"
+              "    float tileX = floor(texX / 8.0), tileY = floor(texY / 8.0);\n"
+              "    float block = floor(tileX / 32.0) + floor(tileY / 32.0) * (wTiles / 32.0);\n"
+              "    float mapOff = screenBase + block * 2048.0 + (mod(tileY, 32.0) * 32.0 + mod(tileX, 32.0)) * 2.0;\n"
+              "    if (mapOff + 1.0 >= 98304.0) return 0.0;\n"
+              "    float e0 = vb(mapOff), e1 = vb(mapOff + 1.0);\n"
+              "    float entry = e0 + 256.0 * e1;\n"
+              "    float tileNum = e0 + 256.0 * mod(e1, 4.0);\n"
+              "    float hflip = bf(e1, 4.0, 2.0), vflip = bf(e1, 8.0, 2.0);\n"
+              "    float bank = floor(e1 / 16.0);\n"
+              "    float px = mod(texX, 8.0), py = mod(texY, 8.0);\n"
+              "    if (hflip > 0.5) px = 7.0 - px;\n"
+              "    if (vflip > 0.5) py = 7.0 - py;\n"
+              "    float idx;\n"
+              "    if (c256 > 0.5) {\n"
+              "        float a = charBase + tileNum * 64.0 + py * 8.0 + px;\n"
+              "        if (a >= 98304.0) return 0.0;\n"
+              "        idx = vb(a);\n"
+              "        if (idx < 0.5) return 0.0;\n"
+              "    } else {\n"
+              "        float a = charBase + tileNum * 32.0 + py * 4.0 + floor(px / 2.0);\n"
+              "        if (a >= 98304.0) return 0.0;\n"
+              "        float b = vb(a);\n"
+              "        float hi = floor(b / 16.0);\n"
+              "        float n = (mod(px, 2.0) > 0.5) ? hi : b - hi * 16.0;\n"
+              "        if (n < 0.5) return 0.0;\n"
+              "        idx = n + bank * 16.0;\n"
+              "    }\n"
+              "    return pal16(idx) + 1.0;\n"
+              "}\n"
+              "\n"
+              "// affine position for BG2 (base 0x20) / BG3 (base 0x30); exact in fp32 by splitting off the low 8 bits\n"
+              "vec2 affinePos(float base, float x) {\n"
+              "    float pa = s16(base), pb = s16(base + 2.0), pc = s16(base + 4.0), pd = s16(base + 6.0);\n"
+              "    vec2 rxv = s28hl(base + 8.0), ryv = s28hl(base + 12.0);\n"
+              "    float rxh = rxv.x, rxl = rxv.y, ryh = ryv.x, ryl = ryv.y;\n"
+              "    float tx = rxh + floor((rxl + L * pb + x * pa) / 256.0);\n"
+              "    float ty = ryh + floor((ryl + L * pd + x * pc) / 256.0);\n"
+              "    return vec2(tx, ty);\n"
+              "}\n"
+              "\n"
+              "float bgAffine(float lay, float x) {\n"
+              "    float bgcnt = io16(8.0 + 2.0 * lay);\n"
+              "    float charBase = bf(bgcnt, 4.0, 4.0) * 16384.0;\n"
+              "    float screenBase = bf(bgcnt, 256.0, 32.0) * 2048.0;\n"
+              "    float wrap = bf(bgcnt, 8192.0, 2.0);\n"
+              "    float size = bf(bgcnt, 16384.0, 4.0);\n"
+              "    float pixels;\n"
+              "    if (size < 0.5) pixels = 128.0; else if (size < 1.5) pixels = 256.0; else if (size < 2.5) pixels = 512.0; else pixels = 1024.0;\n"
+              "    vec2 t = affinePos(lay < 2.5 && lay > 1.5 ? 32.0 : 48.0, x);\n"
+              "    if (wrap > 0.5) { t = mod(t, pixels); }\n"
+              "    else if (t.x < 0.0 || t.x >= pixels || t.y < 0.0 || t.y >= pixels) return 0.0;\n"
+              "    float mapOff = screenBase + floor(t.y / 8.0) * (pixels / 8.0) + floor(t.x / 8.0);\n"
+              "    if (mapOff >= 98304.0) return 0.0;\n"
+              "    float tileIndex = vb(mapOff);\n"
+              "    float a = charBase + tileIndex * 64.0 + mod(t.y, 8.0) * 8.0 + mod(t.x, 8.0);\n"
+              "    if (a >= 98304.0) return 0.0;\n"
+              "    float idx = vb(a);\n"
+              "    if (idx < 0.5) return 0.0;\n"
+              "    return pal16(idx) + 1.0;\n"
+              "}\n"
+              "\n"
+              "float bgBitmap(float mode, float dispcnt, float x) {\n"
+              "    vec2 t = affinePos(32.0, x);\n"
+              "    float direct = (mode > 3.5) ? 0.0 : 1.0;\n"
+              "    float w = (mode > 4.5) ? 160.0 : 240.0;\n"
+              "    float h = (mode > 4.5) ? 128.0 : 160.0;\n"
+              "    float bpp = direct > 0.5 ? 2.0 : 1.0;\n"
+              "    float fb = (mode > 3.5 && bf(dispcnt, 16.0, 2.0) > 0.5) ? 40960.0 : 0.0;\n"
+              "    if (t.x < 0.0 || t.x >= w || t.y < 0.0 || t.y >= h) return 0.0;\n"
+              "    float off = fb + (t.y * w + t.x) * bpp;\n"
+              "    if (off + bpp > 98304.0) return 0.0;\n"
+              "    if (direct > 0.5) return vb(off) + 256.0 * vb(off + 1.0) + 1.0;\n"
+              "    float idx = vb(off);\n"
+              "    if (idx < 0.5) return 0.0;\n"
+              "    return pal16(idx) + 1.0;\n"
+              "}\n"
+              "\n"
+              "vec3 lut(float r, float g, float b) {\n"
+              "    float i = r + g * 32.0 + b * 1024.0;\n"
+              "    float row = floor(i / 256.0);\n"
+              "    return texture2D(uLut, vec2((i - row * 256.0 + 0.5) / 256.0, (row + 0.5) / 128.0)).rgb;\n"
+              "}\n"
+              "vec3 lutC(float c) { return lut(bf(c, 1.0, 32.0), bf(c, 32.0, 32.0), bf(c, 1024.0, 32.0)); }\n"
+              "\n"
+              "void main() {\n"
+              "    float x = floor(gl_FragCoord.x);\n"
+              "    L = floor(gl_FragCoord.y);\n"
+              "    float dispcnt = io16(96.0);\n"
+              "    if (bf(dispcnt, 128.0, 2.0) > 0.5) { gl_FragColor = vec4(lut(31.0, 31.0, 31.0), 1.0); return; }\n"
+              "    float mode = mod(dispcnt, 8.0);\n"
+              "\n"
+              "    // ---- window control for this pixel ----\n"
+              "    float ctrl = 63.0;\n"
+              "    vec4 ob = texture2D(uObj, vec2((x + 0.5) / 240.0, (L + 0.5) / 160.0));\n"
+              "    float anyWin = bf(dispcnt, 8192.0, 8.0);\n"
+              "    if (anyWin > 0.5) {\n"
+              "        float winin = io16(72.0), winout = io16(74.0);\n"
+              "        float w0 = 0.0, w1 = 0.0;\n"
+              "        if (bf(dispcnt, 8192.0, 2.0) > 0.5) {\n"
+              "            float v = io16(68.0); float y1 = floor(v / 256.0), y2 = mod(v, 256.0);\n"
+              "            if (y2 > 160.0 || y1 > y2) y2 = 160.0;\n"
+              "            float h = io16(64.0); float x1 = floor(h / 256.0), x2 = mod(h, 256.0);\n"
+              "            if (x2 > 240.0 || x1 > x2) x2 = 240.0;\n"
+              "            if (L >= y1 && L < y2 && x >= x1 && x < x2) w0 = 1.0;\n"
+              "        }\n"
+              "        if (bf(dispcnt, 16384.0, 2.0) > 0.5) {\n"
+              "            float v = io16(70.0); float y1 = floor(v / 256.0), y2 = mod(v, 256.0);\n"
+              "            if (y2 > 160.0 || y1 > y2) y2 = 160.0;\n"
+              "            float h = io16(66.0); float x1 = floor(h / 256.0), x2 = mod(h, 256.0);\n"
+              "            if (x2 > 240.0 || x1 > x2) x2 = 240.0;\n"
+              "            if (L >= y1 && L < y2 && x >= x1 && x < x2) w1 = 1.0;\n"
+              "        }\n"
+              "        if (w0 > 0.5) ctrl = mod(winin, 64.0);\n"
+              "        else if (w1 > 0.5) ctrl = mod(floor(winin / 256.0), 64.0);\n"
+              "        else if (bf(dispcnt, 32768.0, 2.0) > 0.5 && ob.a > 0.5) ctrl = mod(floor(winout / 256.0), 64.0);\n"
+              "        else ctrl = mod(winout, 64.0);\n"
+              "    }\n"
+              "    float blendOn = bf(ctrl, 32.0, 2.0);\n"
+              "\n"
+              "    float bldcnt = io16(80.0), bldalpha = io16(82.0);\n"
+              "    float bldy = min(16.0, mod(io16(84.0), 32.0));\n"
+              "    float first = mod(bldcnt, 64.0), secondT = mod(floor(bldcnt / 256.0), 64.0);\n"
+              "    float effect = bf(bldcnt, 64.0, 4.0);\n"
+              "\n"
+              "    float backdrop = pal16(0.0);\n"
+              "    topC = backdrop; topK = 100000.0; topL = 5.0;\n"
+              "    topT1 = (blendOn > 0.5 && bf(first, 32.0, 2.0) > 0.5) ? 1.0 : 0.0;\n"
+              "    topT2 = bf(secondT, 32.0, 2.0);\n"
+              "    secC = 0.0; secK = 200000.0; secL = 5.0; secT2 = 0.0; secV = 0.0;\n"
+              "\n"
+              "    // ---- backgrounds (candidate order is irrelevant: keys are unique) ----\n"
+              "    for (int li = 0; li < 4; li++) {\n"
+              "        float lay = float(li);\n"
+              "        float en;\n"
+              "        if (li == 0) en = bf(dispcnt, 256.0, 2.0); else if (li == 1) en = bf(dispcnt, 512.0, 2.0);\n"
+              "        else if (li == 2) en = bf(dispcnt, 1024.0, 2.0); else en = bf(dispcnt, 2048.0, 2.0);\n"
+              "        if (en < 0.5) continue;\n"
+              "        float lbit = (li == 0) ? 1.0 : (li == 1) ? 2.0 : (li == 2) ? 4.0 : 8.0;\n"
+              "        if (bf(ctrl, lbit, 2.0) < 0.5) continue;\n"
+              "        float c = 0.0;\n"
+              "        if (mode < 0.5) c = bgText(lay, x);\n"
+              "        else if (mode < 1.5) { if (li == 2) c = bgAffine(2.0, x); else if (li < 2) c = bgText(lay, x); }\n"
+              "        else if (mode < 2.5) { if (li >= 2) c = bgAffine(lay, x); }\n"
+              "        else if (mode < 5.5) { if (li == 2) c = bgBitmap(mode, dispcnt, x); }\n"
+              "        if (c < 0.5) continue;\n"
+              "        float bgcnt = io16(8.0 + 2.0 * lay);\n"
+              "        float prio = mod(bgcnt, 4.0);\n"
+              "        float t1 = (blendOn > 0.5 && bf(first, lbit, 2.0) > 0.5) ? 1.0 : 0.0;\n"
+              "        submit(c - 1.0, prio * 256.0 + 128.0 + lay, lay, t1, bf(secondT, lbit, 2.0));\n"
+              "    }\n"
+              "\n"
+              "    // ---- sprites ----\n"
+              "    if (bf(dispcnt, 4096.0, 2.0) > 0.5 && bf(ctrl, 16.0, 2.0) > 0.5 && ob.b > 0.0) {\n"
+              "        float flags = floor(ob.b * 255.0 + 0.5);\n"
+              "        if (flags >= 8.0) {\n"
+              "            float prio = mod(flags, 4.0);\n"
+              "            float semi = bf(flags, 4.0, 2.0);\n"
+              "            float c = floor(ob.r * 255.0 + 0.5) + 256.0 * floor(ob.g * 255.0 + 0.5);\n"
+              "            submit(c, prio * 256.0 + 64.0, 4.0, semi, bf(secondT, 16.0, 2.0));\n"
+              "        }\n"
+              "    }\n"
+              "\n"
+              "    // ---- blend / brightness ----\n"
+              "    float outC = topC;\n"
+              "    if ((effect == 1.0 || topL == 4.0) && topT1 > 0.5 && secV > 0.5 && secT2 > 0.5 && !(topL == 4.0 && secL == 4.0)) {\n"
+              "        float eva = min(16.0, mod(bldalpha, 32.0)), evb = min(16.0, mod(floor(bldalpha / 256.0), 32.0));\n"
+              "        float tr = bf(topC, 1.0, 32.0), tg = bf(topC, 32.0, 32.0) * 2.0 + bf(topC, 32768.0, 2.0), tb = bf(topC, 1024.0, 32.0);\n"
+              "        float br = bf(secC, 1.0, 32.0), bg = bf(secC, 32.0, 32.0) * 2.0 + bf(secC, 32768.0, 2.0), bb = bf(secC, 1024.0, 32.0);\n"
+              "        float r = min(31.0, floor((tr * eva + br * evb + 8.0) / 16.0));\n"
+              "        float g6 = min(63.0, floor((tg * eva + bg * evb + 8.0) / 16.0));\n"
+              "        float b = min(31.0, floor((tb * eva + bb * evb + 8.0) / 16.0));\n"
+              "        gl_FragColor = vec4(lut(r, floor(g6 / 2.0), b), 1.0);\n"
+              "        return;\n"
+              "    } else if ((effect == 2.0 || effect == 3.0) && bldy > 0.5 && topT1 > 0.5) {\n"
+              "        float r = bf(topC, 1.0, 32.0), g6 = bf(topC, 32.0, 32.0) * 2.0 + bf(topC, 32768.0, 2.0), b = bf(topC, 1024.0, 32.0);\n"
+              "        if (effect == 2.0) {\n"
+              "            r += floor(((31.0 - r) * bldy + 8.0) / 16.0);\n"
+              "            g6 += floor(((63.0 - g6) * bldy + 8.0) / 16.0);\n"
+              "            b += floor(((31.0 - b) * bldy + 8.0) / 16.0);\n"
+              "        } else {\n"
+              "            r -= floor((r * bldy + 7.0) / 16.0);\n"
+              "            g6 -= floor((g6 * bldy + 7.0) / 16.0);\n"
+              "            b -= floor((b * bldy + 7.0) / 16.0);\n"
+              "        }\n"
+              "        gl_FragColor = vec4(lut(r, floor(g6 / 2.0), b), 1.0);\n"
+              "        return;\n"
+              "    }\n"
+              "    gl_FragColor = vec4(lutC(outC), 1.0);\n"
+              "}\n";
+          #endif
+          MKSC_EOF_18
       - name: Embed ios-legacy/Sources/MenuViewController.h
         run: |
           set -euo pipefail
           mkdir -p ios-legacy/Sources
-          cat > ios-legacy/Sources/MenuViewController.h <<'MKSC_EOF_16'
+          cat > ios-legacy/Sources/MenuViewController.h <<'MKSC_EOF_19'
           #import <UIKit/UIKit.h>
           @interface MenuViewController : UIViewController
           @end
-          MKSC_EOF_16
+          MKSC_EOF_19
       - name: Embed ios-legacy/Sources/MenuViewController.m
         run: |
           set -euo pipefail
           mkdir -p ios-legacy/Sources
-          cat > ios-legacy/Sources/MenuViewController.m <<'MKSC_EOF_17'
+          cat > ios-legacy/Sources/MenuViewController.m <<'MKSC_EOF_20'
           #import "MenuViewController.h"
           #import "GameViewController.h"
           #import "MKSCSession.h"
@@ -923,12 +1661,12 @@ jobs:
           - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskAllButUpsideDown; }
 
           @end
-          MKSC_EOF_17
+          MKSC_EOF_20
       - name: Embed ios-legacy/Sources/PadView.h
         run: |
           set -euo pipefail
           mkdir -p ios-legacy/Sources
-          cat > ios-legacy/Sources/PadView.h <<'MKSC_EOF_18'
+          cat > ios-legacy/Sources/PadView.h <<'MKSC_EOF_21'
           #import <UIKit/UIKit.h>
           #import "GameView.h"
 
@@ -938,12 +1676,12 @@ jobs:
           @property (nonatomic, copy) void (^onKeys)(uint16_t keys);
           @property (nonatomic) MKSCScaleMode scaleMode;     /* portrait layout depends on where the picture ends */
           @end
-          MKSC_EOF_18
+          MKSC_EOF_21
       - name: Embed ios-legacy/Sources/PadView.m
         run: |
           set -euo pipefail
           mkdir -p ios-legacy/Sources
-          cat > ios-legacy/Sources/PadView.m <<'MKSC_EOF_19'
+          cat > ios-legacy/Sources/PadView.m <<'MKSC_EOF_22'
           #import "PadView.h"
           #import "MKSCSession.h"
 
@@ -1094,12 +1832,12 @@ jobs:
           }
 
           @end
-          MKSC_EOF_19
+          MKSC_EOF_22
       - name: Embed ios-legacy/Sources/legacy_time.h
         run: |
           set -euo pipefail
           mkdir -p ios-legacy/Sources
-          cat > ios-legacy/Sources/legacy_time.h <<'MKSC_EOF_20'
+          cat > ios-legacy/Sources/legacy_time.h <<'MKSC_EOF_23'
           /* iOS 7-9 SDKs have no clock_gettime / clock_nanosleep / CLOCK_MONOTONIC (added in iOS 10). Force-included (-include)
            * by toolchain-ios7-armv7.cmake for C, C++ and Obj-C. Taken from the WL4 ioslegacy workflow. */
           #ifndef MKSC_LEGACY_TIME_H
@@ -1133,12 +1871,12 @@ jobs:
           }
           #endif
           #endif
-          MKSC_EOF_20
+          MKSC_EOF_23
       - name: Embed ios-legacy/Sources/main.m
         run: |
           set -euo pipefail
           mkdir -p ios-legacy/Sources
-          cat > ios-legacy/Sources/main.m <<'MKSC_EOF_21'
+          cat > ios-legacy/Sources/main.m <<'MKSC_EOF_24'
           #import <UIKit/UIKit.h>
           #import "AppDelegate.h"
 
@@ -1147,12 +1885,12 @@ jobs:
                   return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
               }
           }
-          MKSC_EOF_21
+          MKSC_EOF_24
       - name: Embed ios-legacy/build.sh
         run: |
           set -euo pipefail
           mkdir -p ios-legacy
-          cat > ios-legacy/build.sh <<'MKSC_EOF_22'
+          cat > ios-legacy/build.sh <<'MKSC_EOF_25'
           #!/usr/bin/env bash
           # Build Mario Kart: Super Circuit for iOS 7 / armv7 -> MKSC-ios7.ipa (unsigned-style, ad-hoc `ldid -S`, jailbreak/TrollStore-less sideload).
           #
@@ -1192,7 +1930,7 @@ jobs:
 
           # 4. game
           cmake -S "$HERE" -B "$OUT/game" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_TOOLCHAIN_FILE="$HERE/toolchain-ios7-armv7.cmake" -DMKSC_IOS_OPT="${MKSC_IOS_OPT:-Os}"
+            -DCMAKE_TOOLCHAIN_FILE="$HERE/toolchain-ios7-armv7.cmake" -DMKSC_IOS_OPT="${MKSC_IOS_OPT:-O2}"
           ninja -C "$OUT/game" MKSCLegacy
 
           # 5. bundle + ad-hoc sign + ipa
@@ -1201,13 +1939,13 @@ jobs:
           ldid -S"$HERE/Resources/entitlements.plist" "$APP/MKSCLegacy"
           ( cd "$OUT/ipa" && zip -qr "$OUT/MKSC-ios7.ipa" Payload )
           echo "built: $OUT/MKSC-ios7.ipa"
-          MKSC_EOF_22
+          MKSC_EOF_25
           chmod +x ios-legacy/build.sh
       - name: Embed ios-legacy/host/host_window_ios.cpp
         run: |
           set -euo pipefail
           mkdir -p ios-legacy/host
-          cat > ios-legacy/host/host_window_ios.cpp <<'MKSC_EOF_23'
+          cat > ios-legacy/host/host_window_ios.cpp <<'MKSC_EOF_26'
           // host_window_ios.cpp — SDL-free gbarecomp::HostWindow backend for the iOS 7 / armv7 build.
           //
           // Modelled on host_window_web.cpp (also SDL-free). The UIKit shell owns the window, the on-screen pad, MFi
@@ -1216,6 +1954,7 @@ jobs:
           #include "host_window.h"
           #include "color_lut.h"
           #include "gba_ppu.h"
+          #include <cstdlib>
           #include "mksc_host.h"
           #include <algorithm>
           #include <atomic>
@@ -1306,6 +2045,83 @@ jobs:
           }
           }  // extern "C"
 
+
+          extern void (*g_ios_ppu_hook)(gba::GbaPpu*);   // runtime.cpp (patched)
+
+          namespace {
+          // ---- GPU path: captures per-scanline PPU state; frames are composed on the GPU by the UIKit shell ----
+          struct GpuShared {
+              std::atomic<bool> enabled{false};
+              std::mutex mu;
+              MKSCGpuFrame* buf[3] = {nullptr, nullptr, nullptr};
+              int w = 0, r = 1, u = 2;
+              bool fresh = false, vram_dirty = true, pal_varies = false;
+              std::vector<uint8_t> last_vram = std::vector<uint8_t>(98304, 0);
+              bool cur_vram_changed = false, cur_pal_varies = false;
+              unsigned ver = 1, buf_ver[3] = {0, 0, 0};
+          };
+          GpuShared& G() { static GpuShared g; return g; }
+
+          struct GpuObserver : gba::GbaPpu::PresentationObserver {
+              void scanline(const gba::GbaPpu&, uint32_t, uint16_t, const uint8_t*, const uint8_t*, const uint8_t*,
+                            const uint8_t*) override {}
+              void scanline_state(const gba::GbaPpu&, uint32_t y, uint16_t dispcnt, const uint8_t* io, const uint8_t* vram,
+                                  const uint8_t* oam, const uint8_t* pal) override {
+                  if (y >= 160) return;
+                  auto& g = G();
+                  MKSCGpuFrame* f = g.buf[g.w];
+                  std::memcpy(f->line[y], io, 0x60);
+                  f->line[y][0x60] = uint8_t(dispcnt); f->line[y][0x61] = uint8_t(dispcnt >> 8);
+                  std::memcpy(f->pal[y], pal, 1024);
+                  if (y == 0) {
+                      g.cur_pal_varies = false;
+                      g.cur_vram_changed = std::memcmp(g.last_vram.data(), vram, 98304) != 0;
+                      if (g.cur_vram_changed) { std::memcpy(g.last_vram.data(), vram, 98304); ++g.ver; }
+                      if (g.buf_ver[g.w] != g.ver) { std::memcpy(f->vram, vram, 98304); g.buf_ver[g.w] = g.ver; }
+                      std::memcpy(f->oam, oam, 1024);
+                  } else if (!g.cur_pal_varies && std::memcmp(f->pal[y], f->pal[0], 1024) != 0) {
+                      g.cur_pal_varies = true;
+                  }
+              }
+              void frame_ready() override {
+                  auto& g = G();
+                  std::lock_guard<std::mutex> l(g.mu);
+                  if (g.cur_vram_changed) g.vram_dirty = true;
+                  if (g.cur_pal_varies) g.pal_varies = true;
+                  std::swap(g.w, g.r);
+                  g.fresh = true;
+              }
+              void restored() noexcept override {}
+          };
+          GpuObserver g_gpu_obs;
+          void ios_ppu_hook(gba::GbaPpu* ppu) {
+              auto& g = G();
+              if (!g.enabled.load()) return;
+              for (int i = 0; i < 3; ++i) if (!g.buf[i]) g.buf[i] = static_cast<MKSCGpuFrame*>(std::calloc(1, sizeof(MKSCGpuFrame)));
+              ppu->set_presentation_observer(&g_gpu_obs);
+              ppu->set_rasterization_enabled(false);
+              std::fprintf(stderr, "host_ios: GPU video path active\n");
+          }
+          }  // namespace
+
+          extern "C" {
+          void mksc_gpu_enable(int on) {
+              G().enabled.store(on != 0);
+              g_ios_ppu_hook = on ? &ios_ppu_hook : nullptr;
+          }
+          int mksc_gpu_is_enabled(void) { return G().enabled.load() ? 1 : 0; }
+          const MKSCGpuFrame* mksc_gpu_take(int* flags) {
+              auto& g = G();
+              std::lock_guard<std::mutex> l(g.mu);
+              if (!g.fresh) return nullptr;
+              std::swap(g.u, g.r);
+              g.fresh = false;
+              if (flags) *flags = (g.vram_dirty ? 1 : 0) | (g.pal_varies ? 2 : 0);
+              g.vram_dirty = false; g.pal_varies = false;
+              return g.buf[g.u];
+          }
+          }  // extern "C"
+
           namespace gbarecomp {
           namespace {
           std::unique_ptr<runtime::ColorLut> g_lut;
@@ -1345,8 +2161,17 @@ jobs:
               if (!open_ || !rgb) return;
               auto& s = S();
               std::lock_guard<std::mutex> l(s.vmu);
-              g_lut->map_rgb888(rgb, s.rgb.data(), kW, kH);
+              if (!G().enabled.load()) g_lut->map_rgb888(rgb, s.rgb.data(), kW, kH);
               ++s.seq; if (s.seq < 0) s.seq = 0;
+              // Speed probe for the device log (mksc.log): guest frames per second, 60 = full speed.
+              static auto t0 = std::chrono::steady_clock::now();
+              static int n = 0;
+              if (++n == 300) {
+                  const auto t1 = std::chrono::steady_clock::now();
+                  const double dt = std::chrono::duration<double>(t1 - t0).count();
+                  std::fprintf(stderr, "mksc: %.1f fps (60 = full speed)\n", 300.0 / (dt > 0 ? dt : 1));
+                  t0 = t1; n = 0;
+              }
           }
           void HostWindow::present(const uint8_t* rgb, unsigned sw, unsigned sh) {
               if (!rgb) return;
@@ -1445,12 +2270,123 @@ jobs:
           void host_haptic_pulse(int, float) {}
           void host_request_settings_menu() { g_settings.store(true); }
           }  // namespace gbarecomp
-          MKSC_EOF_23
+
+          extern "C" void mksc_gpu_lut(uint8_t* out) {
+              const auto* t = gbarecomp::g_lut ? gbarecomp::g_lut->native_rgb_table() : nullptr;
+              for (int i = 0; i < 32768; ++i) {
+                  if (t) { out[3*i] = (*t)[i][0]; out[3*i+1] = (*t)[i][1]; out[3*i+2] = (*t)[i][2]; }
+                  else {
+                      const int r = i & 31, g = (i >> 5) & 31, b = (i >> 10) & 31;
+                      out[3*i] = uint8_t((r << 3) | (r >> 2)); out[3*i+1] = uint8_t((g << 3) | (g >> 2)); out[3*i+2] = uint8_t((b << 3) | (b >> 2));
+                  }
+              }
+          }
+          MKSC_EOF_26
+      - name: Embed ios-legacy/host/mksc_gpu_sprites.c
+        run: |
+          set -euo pipefail
+          mkdir -p ios-legacy/host
+          cat > ios-legacy/host/mksc_gpu_sprites.c <<'MKSC_EOF_27'
+          #include "mksc_gpu_sprites.h"
+          #include <stdlib.h>
+
+          static const int kWH[3][4][2] = {
+              {{8, 8}, {16, 16}, {32, 32}, {64, 64}},
+              {{16, 8}, {32, 8}, {32, 16}, {64, 32}},
+              {{8, 16}, {8, 32}, {16, 32}, {32, 64}},
+          };
+          typedef struct { int key; int idx; } Ent;
+          static int cmp_desc(const void *a, const void *b) { return ((const Ent *)b)->key - ((const Ent *)a)->key; }
+          static int rd16(const uint8_t *p, int o) { return p[o] | (p[o + 1] << 8); }
+          static int rds16(const uint8_t *p, int o) { int v = rd16(p, o); return v >= 32768 ? v - 65536 : v; }
+
+          static float *emit(float *o, const uint8_t *oam, int idx, int bg_mode, int obj1d, int *ok) {
+              const uint8_t *e = oam + idx * 8;
+              int a0 = rd16(e, 0), a1 = rd16(e, 2), a2 = rd16(e, 4);
+              int rot = (a0 & 0x100) != 0, dbl = (a0 & 0x200) != 0;
+              int shape = (a0 >> 14) & 3, size = (a1 >> 14) & 3;
+              int sw, sh, sy, sx, bw, bh;
+              float pa = 0, pb = 0, pc = 0, pd = 0;
+              *ok = 0;
+              if (shape >= 3) return o;
+              if ((a2 & 0x3FF) < 512 && bg_mode >= 3) return o;
+              sw = kWH[shape][size][0]; sh = kWH[shape][size][1];
+              sy = a0 & 0xFF; if (sy >= 160) sy -= 256;
+              sx = a1 & 0x1FF; if (sx & 0x100) sx -= 0x200;
+              bw = sw; bh = sh;
+              if (rot) {
+                  const uint8_t *g = oam + ((a1 >> 9) & 0x1F) * 0x20;
+                  pa = (float)rds16(g, 6); pb = (float)rds16(g, 14); pc = (float)rds16(g, 22); pd = (float)rds16(g, 30);
+                  if (dbl) { bw = sw * 2; bh = sh * 2; }
+              }
+              {
+                  float x0 = (float)sx, x1 = (float)(sx + bw), y0 = (float)sy, y1 = (float)(sy + bh);
+                  float xs[6] = {x0, x1, x0, x1, x1, x0}, ys[6] = {y0, y0, y1, y0, y1, y1};
+                  int k, i;
+                  float c[20] = {
+                      (float)sx, (float)sy, (float)bw, (float)bh,
+                      (float)sw, (float)sh, rot ? 1.f : 0.f, 0.f,
+                      pa, pb, pc, pd,
+                      (float)(a2 & 0x3FF), (float)((a2 >> 12) & 0xF), (a0 & 0x2000) ? 1.f : 0.f, obj1d ? 1.f : 0.f,
+                      (!rot && (a1 & 0x1000)) ? 1.f : 0.f, (!rot && (a1 & 0x2000)) ? 1.f : 0.f, (float)((a2 >> 10) & 3),
+                      (((a0 >> 10) & 3) == 1) ? 1.f : 0.f,
+                  };
+                  for (k = 0; k < 6; ++k) {
+                      *o++ = xs[k]; *o++ = ys[k];
+                      for (i = 0; i < 20; ++i) *o++ = c[i];
+                  }
+              }
+              *ok = 1;
+              return o;
+          }
+
+          void mksc_build_sprites(const uint8_t *oam, int dispcnt, float *main_out, int *main_count, float *win_out, int *win_count) {
+              Ent m[128], w[128];
+              int nm = 0, nw = 0, i, ok;
+              int bg_mode = dispcnt & 7, obj1d = (dispcnt & 0x40) != 0;
+              float *o;
+              for (i = 0; i < 128; ++i) {
+                  int a0 = rd16(oam + i * 8, 0), a2 = rd16(oam + i * 8, 4);
+                  int mode = (a0 >> 10) & 3;
+                  if (!(a0 & 0x100) && (a0 & 0x200)) continue;
+                  if (mode == 2) { if (dispcnt & 0x8000) { w[nw].key = i; w[nw].idx = i; ++nw; } }
+                  else if (mode != 3 && (dispcnt & 0x1000)) { m[nm].key = ((a2 >> 10) & 3) * 256 + i; m[nm].idx = i; ++nm; }
+              }
+              qsort(m, nm, sizeof(Ent), cmp_desc);
+              o = main_out; *main_count = 0;
+              for (i = 0; i < nm; ++i) { o = emit(o, oam, m[i].idx, bg_mode, obj1d, &ok); if (ok) *main_count += 6; }
+              o = win_out; *win_count = 0;
+              for (i = 0; i < nw; ++i) { o = emit(o, oam, w[i].idx, bg_mode, obj1d, &ok); if (ok) *win_count += 6; }
+          }
+          MKSC_EOF_27
+      - name: Embed ios-legacy/host/mksc_gpu_sprites.h
+        run: |
+          set -euo pipefail
+          mkdir -p ios-legacy/host
+          cat > ios-legacy/host/mksc_gpu_sprites.h <<'MKSC_EOF_28'
+          /* mksc_gpu_sprites.h — OAM -> quad list for the GPU sprite pass (pure C, shared by the iOS shell and the test rig). */
+          #ifndef MKSC_GPU_SPRITES_H
+          #define MKSC_GPU_SPRITES_H
+          #include <stdint.h>
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          #define MKSC_SPR_FLOATS 22            /* pos(2) + 5 x vec4 */
+          #define MKSC_SPR_MAXVERTS (128 * 6)
+          /* main_out / win_out: MKSC_SPR_MAXVERTS * MKSC_SPR_FLOATS floats each. Counts are in vertices (6 per sprite).
+           * main = normal + semi-transparent sprites sorted so the highest-priority sprite is drawn last;
+           * win  = OBJ-window sprites (only when DISPCNT bit 15 is set). */
+          void mksc_build_sprites(const uint8_t *oam, int dispcnt, float *main_out, int *main_count, float *win_out, int *win_count);
+          #ifdef __cplusplus
+          }
+          #endif
+          #endif
+          MKSC_EOF_28
       - name: Embed ios-legacy/host/mksc_host.h
         run: |
           set -euo pipefail
           mkdir -p ios-legacy/host
-          cat > ios-legacy/host/mksc_host.h <<'MKSC_EOF_24'
+          cat > ios-legacy/host/mksc_host.h <<'MKSC_EOF_29'
           /* mksc_host.h — C ABI between the UIKit shell (Obj-C) and the gbarecomp iOS HostWindow backend.
            * All functions are thread-safe. Video: UI thread polls. Audio: AudioQueue thread pulls.
            * Input: UI thread pushes. Lifecycle: UI thread signals, game thread blocks in wait_for_foreground(). */
@@ -1477,6 +2413,23 @@ jobs:
            * Returns the frame sequence number (changes whenever a new frame is available), or -1 if none yet. */
           int  mksc_copy_frame(uint32_t *out);
 
+          /* ---- GPU video path (optional). Enable BEFORE mksc_start; the CPU rasteriser is then switched off and the
+           * UI thread composes frames itself from per-scanline state. Row layout of MKSCGpuFrame.line[y]:
+           * bytes 0..0x5F = IO image 0x00..0x5F (affine refs already per-line), 0x60/0x61 = DISPCNT lo/hi. */
+          typedef struct {
+              uint8_t line[160][128];
+              uint8_t pal[160][1024];
+              uint8_t vram[98304];
+              uint8_t oam[1024];
+          } MKSCGpuFrame;
+          void mksc_gpu_enable(int on);
+          int  mksc_gpu_is_enabled(void);
+          /* Returns the newest unseen frame (valid until the next call), or NULL if none. flags: bit0 = VRAM changed since
+           * the previous successful take, bit1 = palette differs between lines. */
+          const MKSCGpuFrame *mksc_gpu_take(int *flags);
+          /* 32768 BGR555 -> RGB888 (3 bytes each): the screen colour LUT (identity-expanded when raw). */
+          void mksc_gpu_lut(uint8_t *out);
+
           /* Pull interleaved stereo S16 at out_rate. Always fills `frames` frames (silence on underrun). */
           void mksc_read_audio(int16_t *out, size_t frames, uint32_t out_rate);
 
@@ -1488,12 +2441,12 @@ jobs:
           }
           #endif
           #endif
-          MKSC_EOF_24
+          MKSC_EOF_29
       - name: Embed ios-legacy/host/mksc_ios_core.cpp
         run: |
           set -euo pipefail
           mkdir -p ios-legacy/host
-          cat > ios-legacy/host/mksc_ios_core.cpp <<'MKSC_EOF_25'
+          cat > ios-legacy/host/mksc_ios_core.cpp <<'MKSC_EOF_30'
           // mksc_ios_core.cpp — starts the recompiled Mario Kart: Super Circuit on a dedicated big-stack thread.
           // iOS 7 / armv7 build: no launcher, no mods, no netplay, fixed 240x160 view (the UIKit shell does the presenting).
           #include "mksc_host.h"
@@ -1573,12 +2526,12 @@ jobs:
           void mksc_flush_save(void) { /* the runtime persists battery RAM on enter_background (see HostWindow::pump) */ }
           const char* mksc_last_error(void) { return g_err.c_str(); }
           }
-          MKSC_EOF_25
+          MKSC_EOF_30
       - name: Embed ios-legacy/patches/gbarecomp-ios-host.patch
         run: |
           set -euo pipefail
           mkdir -p ios-legacy/patches
-          cat > ios-legacy/patches/gbarecomp-ios-host.patch <<'MKSC_EOF_26'
+          cat > ios-legacy/patches/gbarecomp-ios-host.patch <<'MKSC_EOF_31'
           diff --git a/CMakeLists.txt b/CMakeLists.txt
           index 4e8915a..12cf7d7 100644
           --- a/CMakeLists.txt
@@ -1659,6 +2612,33 @@ jobs:
                if (region==2u || region==3u) {
                    const uint32_t mask=region==2u ? 0x3FFFFu : 0x7FFFu;
                    const uint8_t* ram=region==2u ? ewram_.data() : iwram_.data();
+          diff --git a/src/gba/gba_ppu.cpp b/src/gba/gba_ppu.cpp
+          index 9c6fb62..1ed2b6f 100644
+          --- a/src/gba/gba_ppu.cpp
+          +++ b/src/gba/gba_ppu.cpp
+          @@ -3042,6 +3042,7 @@ void GbaPpu::render_scanline(uint32_t y,
+                   state.y += pd;
+               }
+           
+          +    if (presentation_) presentation_->scanline_state(*this, y, dispcnt, affine_io.data(), vram, oam, pal);
+               if (!rasterization_enabled_) return;
+           #if defined(GBARECOMP_NATIVE_DRAW_JOBS)
+               // Capture at the existing post-affine, pre-HBlank-DMA boundary. Foreign
+          diff --git a/src/gba/gba_ppu.h b/src/gba/gba_ppu.h
+          index ed8b172..ad533c4 100644
+          --- a/src/gba/gba_ppu.h
+          +++ b/src/gba/gba_ppu.h
+          @@ -75,6 +75,10 @@ public:
+                   virtual void scanline(const GbaPpu&, uint32_t y, uint16_t dispcnt,
+                                         const uint8_t* io, const uint8_t* vram,
+                                         const uint8_t* oam, const uint8_t* pal) = 0;
+          +        // iOS host: post-affine line state (affine_io = 0x60 bytes of IO).
+          +        virtual void scanline_state(const GbaPpu&, uint32_t, uint16_t,
+          +                                    const uint8_t*, const uint8_t*,
+          +                                    const uint8_t*, const uint8_t*) {}
+                   virtual void frame_ready() = 0;
+                   virtual void restored() noexcept = 0;
+               };
           diff --git a/src/runtime/mobile_platform.cpp b/src/runtime/mobile_platform.cpp
           index 0b3379e..07e908d 100644
           --- a/src/runtime/mobile_platform.cpp
@@ -1728,12 +2708,36 @@ jobs:
            #else
                (void)reserve_bytes;
            #endif
-          MKSC_EOF_26
+          diff --git a/src/runtime/runtime.cpp b/src/runtime/runtime.cpp
+          index 6b69639..73877e9 100644
+          --- a/src/runtime/runtime.cpp
+          +++ b/src/runtime/runtime.cpp
+          @@ -84,6 +84,9 @@
+           #include <string_view>
+           #include <thread>
+           #include <vector>
+          +#if defined(GBARECOMP_IOS_HOST)
+          +void (*g_ios_ppu_hook)(gba::GbaPpu*) = nullptr;
+          +#endif
+           
+           // Authoritative IRQ-entry counter, incremented in runtime_irq (runtime_arm.cpp)
+           // at the actual vectoring site. The TCP `counters` command surfaces it via
+          @@ -2205,6 +2208,9 @@ int run_game(int argc, char** argv, const RunOptions& opts) {
+           
+               set_active_bus(&bus);
+               set_active_ppu(&ppu);
+          +#if defined(GBARECOMP_IOS_HOST)
+          +    if (g_ios_ppu_hook) g_ios_ppu_hook(&ppu);
+          +#endif
+               runtime_init(&bus);
+               reset_recomp_cpu();
+               self_heal_reset();  // fresh coverage tally for this machine bring-up
+          MKSC_EOF_31
       - name: Embed ios-legacy/regen.sh
         run: |
           set -euo pipefail
           mkdir -p ios-legacy
-          cat > ios-legacy/regen.sh <<'MKSC_EOF_27'
+          cat > ios-legacy/regen.sh <<'MKSC_EOF_32'
           #!/usr/bin/env bash
           # Bash equivalent of tools/regen.ps1: native gba_recompile on YOUR ROM -> ../generated/*.cpp
           set -euo pipefail
@@ -1752,13 +2756,402 @@ jobs:
           fi
           mkdir -p "$ROOT/generated"
           "$HOSTB/gba_recompile" "${args[@]}" --out "$ROOT/generated" --max-functions 65536
-          MKSC_EOF_27
+          MKSC_EOF_32
           chmod +x ios-legacy/regen.sh
+      - name: Embed ios-legacy/shaders/comp.fs
+        run: |
+          set -euo pipefail
+          mkdir -p ios-legacy/shaders
+          cat > ios-legacy/shaders/comp.fs <<'MKSC_EOF_33'
+          #ifdef GL_FRAGMENT_PRECISION_HIGH
+          precision highp float;
+          #else
+          precision mediump float;
+          #endif
+          uniform sampler2D uVram;   // 512x192 LUMINANCE
+          uniform sampler2D uPal;    // 512x160 LUMINANCE_ALPHA
+          uniform sampler2D uIo;     // 128x160 LUMINANCE: per line IO image (0x00..0x5F) + DISPCNT at 0x60/0x61
+          uniform sampler2D uObj;    // 240x160 RGBA: sprite layer (see sprite.fs), A = OBJ-window flag
+          uniform sampler2D uLut;    // 256x128 RGB: BGR555 -> display colour
+          uniform float uPalVary;
+
+          float L;                   // current scanline
+          float vb(float a) {
+              float row = floor(a / 512.0);
+              float col = a - row * 512.0;
+              return floor(texture2D(uVram, vec2((col + 0.5) / 512.0, (row + 0.5) / 192.0)).r * 255.0 + 0.5);
+          }
+          float pal16(float e) {
+              vec4 t = texture2D(uPal, vec2((e + 0.5) / 512.0, (L * uPalVary + 0.5) / 160.0));
+              return floor(t.r * 255.0 + 0.5) + 256.0 * floor(t.a * 255.0 + 0.5);
+          }
+          float iob(float o) {
+              return floor(texture2D(uIo, vec2((o + 0.5) / 128.0, (L + 0.5) / 160.0)).r * 255.0 + 0.5);
+          }
+          float io16(float o) { return iob(o) + 256.0 * iob(o + 1.0); }
+          float s16(float o) { float v = io16(o); return v >= 32768.0 ? v - 65536.0 : v; }
+          // 28-bit signed reference point split into (value >> 8, low byte): a plain float sum would lose bits above 2^24
+          vec2 s28hl(float o) {
+              float h = iob(o + 1.0) + 256.0 * iob(o + 2.0) + 65536.0 * mod(iob(o + 3.0), 16.0);
+              if (h >= 524288.0) h -= 1048576.0;
+              return vec2(h, iob(o));
+          }
+          // (v >> lo) & (m-1) with d = 2^lo, m = 2^n
+          float bf(float v, float d, float m) { return mod(floor(v / d), m); }
+
+          // candidates
+          float topC, topK, topL, topT1, topT2;
+          float secC, secK, secL, secT2, secV;
+
+          void submit(float c, float key, float layer, float t1, float t2) {
+              if (key < topK) {
+                  secC = topC; secK = topK; secL = topL; secT2 = topT2; secV = 1.0;
+                  topC = c; topK = key; topL = layer; topT1 = t1; topT2 = t2;
+              } else if (key < secK) {
+                  secC = c; secK = key; secL = layer; secT2 = t2; secV = 1.0;
+              }
+          }
+
+          // Reads the colour of a text-mode BG pixel. Returns 0 (transparent) or colour+1 (so 0 stays unambiguous).
+          float bgText(float lay, float x) {
+              float bgcnt = io16(8.0 + 2.0 * lay);
+              float charBase = bf(bgcnt, 4.0, 4.0) * 16384.0;
+              float screenBase = bf(bgcnt, 256.0, 32.0) * 2048.0;
+              float c256 = bf(bgcnt, 128.0, 2.0);
+              float size = bf(bgcnt, 16384.0, 4.0);
+              float hofs = mod(io16(16.0 + 4.0 * lay), 512.0);
+              float vofs = mod(io16(18.0 + 4.0 * lay), 512.0);
+              float wTiles = (mod(size, 2.0) > 0.5) ? 64.0 : 32.0;
+              float hTiles = (size >= 2.0) ? 64.0 : 32.0;
+              float texX = mod(x + hofs, wTiles * 8.0);
+              float texY = mod(L + vofs, hTiles * 8.0);
+              float tileX = floor(texX / 8.0), tileY = floor(texY / 8.0);
+              float block = floor(tileX / 32.0) + floor(tileY / 32.0) * (wTiles / 32.0);
+              float mapOff = screenBase + block * 2048.0 + (mod(tileY, 32.0) * 32.0 + mod(tileX, 32.0)) * 2.0;
+              if (mapOff + 1.0 >= 98304.0) return 0.0;
+              float e0 = vb(mapOff), e1 = vb(mapOff + 1.0);
+              float entry = e0 + 256.0 * e1;
+              float tileNum = e0 + 256.0 * mod(e1, 4.0);
+              float hflip = bf(e1, 4.0, 2.0), vflip = bf(e1, 8.0, 2.0);
+              float bank = floor(e1 / 16.0);
+              float px = mod(texX, 8.0), py = mod(texY, 8.0);
+              if (hflip > 0.5) px = 7.0 - px;
+              if (vflip > 0.5) py = 7.0 - py;
+              float idx;
+              if (c256 > 0.5) {
+                  float a = charBase + tileNum * 64.0 + py * 8.0 + px;
+                  if (a >= 98304.0) return 0.0;
+                  idx = vb(a);
+                  if (idx < 0.5) return 0.0;
+              } else {
+                  float a = charBase + tileNum * 32.0 + py * 4.0 + floor(px / 2.0);
+                  if (a >= 98304.0) return 0.0;
+                  float b = vb(a);
+                  float hi = floor(b / 16.0);
+                  float n = (mod(px, 2.0) > 0.5) ? hi : b - hi * 16.0;
+                  if (n < 0.5) return 0.0;
+                  idx = n + bank * 16.0;
+              }
+              return pal16(idx) + 1.0;
+          }
+
+          // affine position for BG2 (base 0x20) / BG3 (base 0x30); exact in fp32 by splitting off the low 8 bits
+          vec2 affinePos(float base, float x) {
+              float pa = s16(base), pb = s16(base + 2.0), pc = s16(base + 4.0), pd = s16(base + 6.0);
+              vec2 rxv = s28hl(base + 8.0), ryv = s28hl(base + 12.0);
+              float rxh = rxv.x, rxl = rxv.y, ryh = ryv.x, ryl = ryv.y;
+              float tx = rxh + floor((rxl + L * pb + x * pa) / 256.0);
+              float ty = ryh + floor((ryl + L * pd + x * pc) / 256.0);
+              return vec2(tx, ty);
+          }
+
+          float bgAffine(float lay, float x) {
+              float bgcnt = io16(8.0 + 2.0 * lay);
+              float charBase = bf(bgcnt, 4.0, 4.0) * 16384.0;
+              float screenBase = bf(bgcnt, 256.0, 32.0) * 2048.0;
+              float wrap = bf(bgcnt, 8192.0, 2.0);
+              float size = bf(bgcnt, 16384.0, 4.0);
+              float pixels;
+              if (size < 0.5) pixels = 128.0; else if (size < 1.5) pixels = 256.0; else if (size < 2.5) pixels = 512.0; else pixels = 1024.0;
+              vec2 t = affinePos(lay < 2.5 && lay > 1.5 ? 32.0 : 48.0, x);
+              if (wrap > 0.5) { t = mod(t, pixels); }
+              else if (t.x < 0.0 || t.x >= pixels || t.y < 0.0 || t.y >= pixels) return 0.0;
+              float mapOff = screenBase + floor(t.y / 8.0) * (pixels / 8.0) + floor(t.x / 8.0);
+              if (mapOff >= 98304.0) return 0.0;
+              float tileIndex = vb(mapOff);
+              float a = charBase + tileIndex * 64.0 + mod(t.y, 8.0) * 8.0 + mod(t.x, 8.0);
+              if (a >= 98304.0) return 0.0;
+              float idx = vb(a);
+              if (idx < 0.5) return 0.0;
+              return pal16(idx) + 1.0;
+          }
+
+          float bgBitmap(float mode, float dispcnt, float x) {
+              vec2 t = affinePos(32.0, x);
+              float direct = (mode > 3.5) ? 0.0 : 1.0;
+              float w = (mode > 4.5) ? 160.0 : 240.0;
+              float h = (mode > 4.5) ? 128.0 : 160.0;
+              float bpp = direct > 0.5 ? 2.0 : 1.0;
+              float fb = (mode > 3.5 && bf(dispcnt, 16.0, 2.0) > 0.5) ? 40960.0 : 0.0;
+              if (t.x < 0.0 || t.x >= w || t.y < 0.0 || t.y >= h) return 0.0;
+              float off = fb + (t.y * w + t.x) * bpp;
+              if (off + bpp > 98304.0) return 0.0;
+              if (direct > 0.5) return vb(off) + 256.0 * vb(off + 1.0) + 1.0;
+              float idx = vb(off);
+              if (idx < 0.5) return 0.0;
+              return pal16(idx) + 1.0;
+          }
+
+          vec3 lut(float r, float g, float b) {
+              float i = r + g * 32.0 + b * 1024.0;
+              float row = floor(i / 256.0);
+              return texture2D(uLut, vec2((i - row * 256.0 + 0.5) / 256.0, (row + 0.5) / 128.0)).rgb;
+          }
+          vec3 lutC(float c) { return lut(bf(c, 1.0, 32.0), bf(c, 32.0, 32.0), bf(c, 1024.0, 32.0)); }
+
+          void main() {
+              float x = floor(gl_FragCoord.x);
+              L = floor(gl_FragCoord.y);
+              float dispcnt = io16(96.0);
+              if (bf(dispcnt, 128.0, 2.0) > 0.5) { gl_FragColor = vec4(lut(31.0, 31.0, 31.0), 1.0); return; }
+              float mode = mod(dispcnt, 8.0);
+
+              // ---- window control for this pixel ----
+              float ctrl = 63.0;
+              vec4 ob = texture2D(uObj, vec2((x + 0.5) / 240.0, (L + 0.5) / 160.0));
+              float anyWin = bf(dispcnt, 8192.0, 8.0);
+              if (anyWin > 0.5) {
+                  float winin = io16(72.0), winout = io16(74.0);
+                  float w0 = 0.0, w1 = 0.0;
+                  if (bf(dispcnt, 8192.0, 2.0) > 0.5) {
+                      float v = io16(68.0); float y1 = floor(v / 256.0), y2 = mod(v, 256.0);
+                      if (y2 > 160.0 || y1 > y2) y2 = 160.0;
+                      float h = io16(64.0); float x1 = floor(h / 256.0), x2 = mod(h, 256.0);
+                      if (x2 > 240.0 || x1 > x2) x2 = 240.0;
+                      if (L >= y1 && L < y2 && x >= x1 && x < x2) w0 = 1.0;
+                  }
+                  if (bf(dispcnt, 16384.0, 2.0) > 0.5) {
+                      float v = io16(70.0); float y1 = floor(v / 256.0), y2 = mod(v, 256.0);
+                      if (y2 > 160.0 || y1 > y2) y2 = 160.0;
+                      float h = io16(66.0); float x1 = floor(h / 256.0), x2 = mod(h, 256.0);
+                      if (x2 > 240.0 || x1 > x2) x2 = 240.0;
+                      if (L >= y1 && L < y2 && x >= x1 && x < x2) w1 = 1.0;
+                  }
+                  if (w0 > 0.5) ctrl = mod(winin, 64.0);
+                  else if (w1 > 0.5) ctrl = mod(floor(winin / 256.0), 64.0);
+                  else if (bf(dispcnt, 32768.0, 2.0) > 0.5 && ob.a > 0.5) ctrl = mod(floor(winout / 256.0), 64.0);
+                  else ctrl = mod(winout, 64.0);
+              }
+              float blendOn = bf(ctrl, 32.0, 2.0);
+
+              float bldcnt = io16(80.0), bldalpha = io16(82.0);
+              float bldy = min(16.0, mod(io16(84.0), 32.0));
+              float first = mod(bldcnt, 64.0), secondT = mod(floor(bldcnt / 256.0), 64.0);
+              float effect = bf(bldcnt, 64.0, 4.0);
+
+              float backdrop = pal16(0.0);
+              topC = backdrop; topK = 100000.0; topL = 5.0;
+              topT1 = (blendOn > 0.5 && bf(first, 32.0, 2.0) > 0.5) ? 1.0 : 0.0;
+              topT2 = bf(secondT, 32.0, 2.0);
+              secC = 0.0; secK = 200000.0; secL = 5.0; secT2 = 0.0; secV = 0.0;
+
+              // ---- backgrounds (candidate order is irrelevant: keys are unique) ----
+              for (int li = 0; li < 4; li++) {
+                  float lay = float(li);
+                  float en;
+                  if (li == 0) en = bf(dispcnt, 256.0, 2.0); else if (li == 1) en = bf(dispcnt, 512.0, 2.0);
+                  else if (li == 2) en = bf(dispcnt, 1024.0, 2.0); else en = bf(dispcnt, 2048.0, 2.0);
+                  if (en < 0.5) continue;
+                  float lbit = (li == 0) ? 1.0 : (li == 1) ? 2.0 : (li == 2) ? 4.0 : 8.0;
+                  if (bf(ctrl, lbit, 2.0) < 0.5) continue;
+                  float c = 0.0;
+                  if (mode < 0.5) c = bgText(lay, x);
+                  else if (mode < 1.5) { if (li == 2) c = bgAffine(2.0, x); else if (li < 2) c = bgText(lay, x); }
+                  else if (mode < 2.5) { if (li >= 2) c = bgAffine(lay, x); }
+                  else if (mode < 5.5) { if (li == 2) c = bgBitmap(mode, dispcnt, x); }
+                  if (c < 0.5) continue;
+                  float bgcnt = io16(8.0 + 2.0 * lay);
+                  float prio = mod(bgcnt, 4.0);
+                  float t1 = (blendOn > 0.5 && bf(first, lbit, 2.0) > 0.5) ? 1.0 : 0.0;
+                  submit(c - 1.0, prio * 256.0 + 128.0 + lay, lay, t1, bf(secondT, lbit, 2.0));
+              }
+
+              // ---- sprites ----
+              if (bf(dispcnt, 4096.0, 2.0) > 0.5 && bf(ctrl, 16.0, 2.0) > 0.5 && ob.b > 0.0) {
+                  float flags = floor(ob.b * 255.0 + 0.5);
+                  if (flags >= 8.0) {
+                      float prio = mod(flags, 4.0);
+                      float semi = bf(flags, 4.0, 2.0);
+                      float c = floor(ob.r * 255.0 + 0.5) + 256.0 * floor(ob.g * 255.0 + 0.5);
+                      submit(c, prio * 256.0 + 64.0, 4.0, semi, bf(secondT, 16.0, 2.0));
+                  }
+              }
+
+              // ---- blend / brightness ----
+              float outC = topC;
+              if ((effect == 1.0 || topL == 4.0) && topT1 > 0.5 && secV > 0.5 && secT2 > 0.5 && !(topL == 4.0 && secL == 4.0)) {
+                  float eva = min(16.0, mod(bldalpha, 32.0)), evb = min(16.0, mod(floor(bldalpha / 256.0), 32.0));
+                  float tr = bf(topC, 1.0, 32.0), tg = bf(topC, 32.0, 32.0) * 2.0 + bf(topC, 32768.0, 2.0), tb = bf(topC, 1024.0, 32.0);
+                  float br = bf(secC, 1.0, 32.0), bg = bf(secC, 32.0, 32.0) * 2.0 + bf(secC, 32768.0, 2.0), bb = bf(secC, 1024.0, 32.0);
+                  float r = min(31.0, floor((tr * eva + br * evb + 8.0) / 16.0));
+                  float g6 = min(63.0, floor((tg * eva + bg * evb + 8.0) / 16.0));
+                  float b = min(31.0, floor((tb * eva + bb * evb + 8.0) / 16.0));
+                  gl_FragColor = vec4(lut(r, floor(g6 / 2.0), b), 1.0);
+                  return;
+              } else if ((effect == 2.0 || effect == 3.0) && bldy > 0.5 && topT1 > 0.5) {
+                  float r = bf(topC, 1.0, 32.0), g6 = bf(topC, 32.0, 32.0) * 2.0 + bf(topC, 32768.0, 2.0), b = bf(topC, 1024.0, 32.0);
+                  if (effect == 2.0) {
+                      r += floor(((31.0 - r) * bldy + 8.0) / 16.0);
+                      g6 += floor(((63.0 - g6) * bldy + 8.0) / 16.0);
+                      b += floor(((31.0 - b) * bldy + 8.0) / 16.0);
+                  } else {
+                      r -= floor((r * bldy + 7.0) / 16.0);
+                      g6 -= floor((g6 * bldy + 7.0) / 16.0);
+                      b -= floor((b * bldy + 7.0) / 16.0);
+                  }
+                  gl_FragColor = vec4(lut(r, floor(g6 / 2.0), b), 1.0);
+                  return;
+              }
+              gl_FragColor = vec4(lutC(outC), 1.0);
+          }
+          MKSC_EOF_33
+      - name: Embed ios-legacy/shaders/comp.vs
+        run: |
+          set -euo pipefail
+          mkdir -p ios-legacy/shaders
+          cat > ios-legacy/shaders/comp.vs <<'MKSC_EOF_34'
+          attribute vec2 aPos;
+          void main() { gl_Position = vec4(aPos, 0.0, 1.0); }
+          MKSC_EOF_34
+      - name: Embed ios-legacy/shaders/gen_header.py
+        run: |
+          set -euo pipefail
+          mkdir -p ios-legacy/shaders
+          cat > ios-legacy/shaders/gen_header.py <<'MKSC_EOF_35'
+          #!/usr/bin/env python3
+          """Regenerates Sources/MKSCShaders.h from shaders/*.vs|fs (the .vs/.fs files are the source of truth, and the
+          desktop test rig in the repo history loads them directly)."""
+          import os, sys
+          here = os.path.dirname(os.path.abspath(__file__))
+          names = [("kSpriteVS", "sprite.vs"), ("kSpriteFS", "sprite.fs"), ("kCompVS", "comp.vs"), ("kCompFS", "comp.fs")]
+          out = ["/* GENERATED by shaders/gen_header.py - do not edit. */", "#ifndef MKSC_SHADERS_H", "#define MKSC_SHADERS_H"]
+          for sym, f in names:
+              lines = open(os.path.join(here, f)).read().split("\n")
+              if lines and lines[-1] == "": lines.pop()
+              out.append("static const char *%s =" % sym)
+              for l in lines:
+                  out.append('    "%s\\n"' % l.replace("\\", "\\\\").replace('"', '\\"'))
+              out[-1] += ";"
+          out.append("#endif")
+          open(os.path.join(here, "..", "Sources", "MKSCShaders.h"), "w").write("\n".join(out) + "\n")
+          MKSC_EOF_35
+      - name: Embed ios-legacy/shaders/sprite.fs
+        run: |
+          set -euo pipefail
+          mkdir -p ios-legacy/shaders
+          cat > ios-legacy/shaders/sprite.fs <<'MKSC_EOF_36'
+          #ifdef GL_FRAGMENT_PRECISION_HIGH
+          precision highp float;
+          #else
+          precision mediump float;
+          #endif
+          // v0 = (sx, sy, bw, bh)  v1 = (sw, sh, affine, 0)  v2 = (pa, pb, pc, pd)
+          // v3 = (tile, palbank, color256, mapping1d)  v4 = (hflip, vflip, prio, semi)
+          varying vec4 v0;
+          varying vec4 v1;
+          varying vec4 v2;
+          varying vec4 v3;
+          varying vec4 v4;
+          uniform sampler2D uVram;   // 512x192 LUMINANCE, byte addressed
+          uniform sampler2D uPal;    // 512x160 LUMINANCE_ALPHA, one row per scanline (BG 0..255, OBJ 256..511)
+          uniform float uPalVary;    // 0: every line uses row 0
+          uniform float uWinPass;    // 1: write only the OBJ-window flag
+
+          float vb(float a) {
+              float row = floor(a / 512.0);
+              float col = a - row * 512.0;
+              return floor(texture2D(uVram, vec2((col + 0.5) / 512.0, (row + 0.5) / 192.0)).r * 255.0 + 0.5);
+          }
+          float pal16(float e, float line) {
+              vec4 t = texture2D(uPal, vec2((e + 0.5) / 512.0, (line * uPalVary + 0.5) / 160.0));
+              return floor(t.r * 255.0 + 0.5) + 256.0 * floor(t.a * 255.0 + 0.5);
+          }
+          void main() {
+              vec2 pix = floor(gl_FragCoord.xy);
+              float sx = floor(v0.x + 0.5), sy = floor(v0.y + 0.5);
+              float sw = floor(v1.x + 0.5), sh = floor(v1.y + 0.5);
+              float i = pix.x - sx;
+              float j = pix.y - sy;
+              float texx, texy;
+              if (v1.z > 0.5) {
+                  float bw = floor(v0.z + 0.5), bh = floor(v0.w + 0.5);
+                  if (i < 0.0 || i >= bw || j < 0.0 || j >= bh) discard;
+                  float dx = i - floor(bw * 0.5);
+                  float dy = j - floor(bh * 0.5);
+                  float pa = floor(v2.x + 0.5), pb = floor(v2.y + 0.5), pc = floor(v2.z + 0.5), pd = floor(v2.w + 0.5);
+                  texx = floor((pa * dx + pb * dy) / 256.0) + floor(sw * 0.5);
+                  texy = floor((pc * dx + pd * dy) / 256.0) + floor(sh * 0.5);
+                  if (texx < 0.0 || texx >= sw || texy < 0.0 || texy >= sh) discard;
+              } else {
+                  if (i < 0.0 || i >= sw || j < 0.0 || j >= sh) discard;
+                  texx = (v4.x > 0.5) ? sw - 1.0 - i : i;
+                  texy = (v4.y > 0.5) ? sh - 1.0 - j : j;
+              }
+              float tile = floor(v3.x + 0.5);
+              float c256 = v3.z;
+              float tw = sw / 8.0;
+              float tx = floor(texx / 8.0), ty = floor(texy / 8.0);
+              float pxt = texx - tx * 8.0, pyt = texy - ty * 8.0;
+              float tstep = (c256 > 0.5) ? 2.0 : 1.0;
+              float thisTile = (v3.w > 0.5) ? tile + (ty * tw + tx) * tstep : tile + ty * 32.0 + tx * tstep;
+              float toff = 65536.0 + thisTile * 32.0;
+              float pidx;
+              if (c256 > 0.5) {
+                  float off = toff + pyt * 8.0 + pxt;
+                  if (off + 1.0 > 98304.0) discard;
+                  pidx = vb(off);
+              } else {
+                  float off = toff + pyt * 4.0 + floor(pxt / 2.0);
+                  if (off + 1.0 > 98304.0) discard;
+                  float b = vb(off);
+                  float hi = floor(b / 16.0);
+                  pidx = (mod(pxt, 2.0) > 0.5) ? hi : b - hi * 16.0;
+              }
+              if (pidx < 0.5) discard;
+              if (uWinPass > 0.5) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
+              if (c256 < 0.5) pidx += floor(v3.y + 0.5) * 16.0;
+              float c = pal16(256.0 + pidx, pix.y);
+              float hi = floor(c / 256.0);
+              float flags = v4.z + 4.0 * v4.w + 8.0;
+              gl_FragColor = vec4((c - hi * 256.0) / 255.0, hi / 255.0, flags / 255.0, 0.0);
+          }
+          MKSC_EOF_36
+      - name: Embed ios-legacy/shaders/sprite.vs
+        run: |
+          set -euo pipefail
+          mkdir -p ios-legacy/shaders
+          cat > ios-legacy/shaders/sprite.vs <<'MKSC_EOF_37'
+          attribute vec2 aPos;
+          attribute vec4 aP0;
+          attribute vec4 aP1;
+          attribute vec4 aP2;
+          attribute vec4 aP3;
+          attribute vec4 aP4;
+          varying vec4 v1;
+          varying vec4 v2;
+          varying vec4 v3;
+          varying vec4 v4;
+          varying vec4 v0;
+          void main() {
+              v0 = aP0; v1 = aP1; v2 = aP2; v3 = aP3; v4 = aP4;
+              gl_Position = vec4(aPos.x / 120.0 - 1.0, aPos.y / 80.0 - 1.0, 0.0, 1.0);
+          }
+          MKSC_EOF_37
       - name: Embed ios-legacy/toolchain-ios7-armv7.cmake
         run: |
           set -euo pipefail
           mkdir -p ios-legacy
-          cat > ios-legacy/toolchain-ios7-armv7.cmake <<'MKSC_EOF_28'
+          cat > ios-legacy/toolchain-ios7-armv7.cmake <<'MKSC_EOF_38'
           # Cross toolchain: Theos' clang (Linux/macOS) + iPhoneOS 9.3 SDK, deployment target iOS 7.0, armv7 only.
           # Required env: IOS_SDK (path to iPhoneOS9.3.sdk), CLANG_DIR (dir with clang/clang++), LIBCXX_PREFIX (see build.sh).
           set(CMAKE_SYSTEM_NAME Darwin)
@@ -1778,7 +3171,7 @@ jobs:
           set(CMAKE_RANLIB "$ENV{CLANG_DIR}/llvm-ranlib" CACHE FILEPATH "")
           set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
           set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
-          MKSC_EOF_28
+          MKSC_EOF_38
       - name: Embed ios-legacy/Resources launch images + game.toml
         run: |
           set -euo pipefail
